@@ -1,9 +1,45 @@
 import type { FailureAnalysisItem, TestMatrixItem } from '../types.js';
+import type { JsonLlmClient } from '../llm/types.js';
+import { safeGenerateJson } from '../llm/safeGenerate.js';
+import { z } from 'zod';
 
-export function analyzeFailures(matrix: TestMatrixItem[]): FailureAnalysisItem[] {
-  return matrix
+const LLM_FAILURE_ANALYSIS_SCHEMA = z.object({
+  items: z.array(z.object({
+    caseId: z.string().min(1),
+    category: z.enum(['business', 'environment', 'test', 'mock', 'observability', 'unknown']),
+    conclusion: z.string().min(1),
+    evidence: z.array(z.string()).default([]),
+    suspectedFiles: z.array(z.string()).default([]),
+    suggestedFixes: z.array(z.string()).default([]),
+  })).default([]),
+});
+
+export async function analyzeFailures(matrix: TestMatrixItem[], llm?: JsonLlmClient): Promise<FailureAnalysisItem[]> {
+  const baseline = matrix
     .filter((item) => item.status === 'failed')
     .map((item) => analyzeFailure(item));
+  if (baseline.length === 0) return baseline;
+
+  const llmResult = await safeGenerateJson(llm, {
+    task: 'failure-analysis',
+    systemPrompt: '你是 DiffGuard 的 Failure Analyzer。基于失败矩阵和运行证据输出结构化归因，不要编造未出现的文件。',
+    userPrompt: JSON.stringify({
+      failedItems: matrix.filter((item) => item.status === 'failed'),
+      baseline,
+    }),
+    schema: LLM_FAILURE_ANALYSIS_SCHEMA,
+    maxTokens: 3000,
+  });
+
+  if (!llmResult?.items.length) return baseline;
+
+  const byCaseId = new Map(baseline.map((item) => [item.caseId, item]));
+  for (const item of llmResult.items) {
+    const current = byCaseId.get(item.caseId);
+    byCaseId.set(item.caseId, current ? mergeFailureAnalysis(current, item) : item);
+  }
+
+  return Array.from(byCaseId.values());
 }
 
 function analyzeFailure(item: TestMatrixItem): FailureAnalysisItem {
@@ -63,4 +99,19 @@ function analyzeFailure(item: TestMatrixItem): FailureAnalysisItem {
     suspectedFiles: [],
     suggestedFixes: [item.fixSuggestion ?? '根据 evidence-bundle.json 中的运行证据进一步排查。'],
   };
+}
+
+function mergeFailureAnalysis(left: FailureAnalysisItem, right: FailureAnalysisItem): FailureAnalysisItem {
+  return {
+    caseId: left.caseId,
+    category: right.category ?? left.category,
+    conclusion: right.conclusion || left.conclusion,
+    evidence: union(left.evidence, right.evidence),
+    suspectedFiles: union(left.suspectedFiles, right.suspectedFiles),
+    suggestedFixes: union(left.suggestedFixes, right.suggestedFixes),
+  };
+}
+
+function union(left: string[], right: string[]): string[] {
+  return Array.from(new Set([...left, ...right].filter(Boolean)));
 }

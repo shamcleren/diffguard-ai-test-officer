@@ -1,12 +1,52 @@
 import type { ChangeAnalysis, ChangeFile, RiskLevel } from '../types.js';
 import type { CollectedContext } from '../collectors/contextCollector.js';
+import type { JsonLlmClient } from '../llm/types.js';
+import { safeGenerateJson } from '../llm/safeGenerate.js';
+import { z } from 'zod';
 
 const HIGH_RISK_KEYWORDS = ['price', 'amount', 'coupon', 'discount', 'payment', 'order', 'auth', 'permission', 'delete'];
+const LLM_CHANGE_ANALYSIS_SCHEMA = z.object({
+  summary: z.string().min(1),
+  riskLevel: z.enum(['low', 'medium', 'high']),
+  impactedApis: z.array(z.string()).default([]),
+  impactedPages: z.array(z.string()).default([]),
+  impactedJourneys: z.array(z.string()).default([]),
+  riskReasons: z.array(z.string()).default([]),
+});
 
-export function analyzeChange(context: CollectedContext): ChangeAnalysis {
+export async function analyzeChange(context: CollectedContext, llm?: JsonLlmClient): Promise<ChangeAnalysis> {
+  const baseline = analyzeChangeByRules(context);
+  const llmResult = await safeGenerateJson(llm, {
+    task: 'change-analysis',
+    systemPrompt: '你是 DiffGuard 的 Change Analyzer。基于 PR diff、需求和文件路径输出结构化风险分析，不要编造不存在的接口。',
+    userPrompt: JSON.stringify({
+      changedPaths: context.changedPaths,
+      requirementText: clip(context.requirementText, 6000),
+      diffText: clip(context.diffText, 12000),
+      baseline,
+      outputContract: 'summary, riskLevel, impactedApis, impactedPages, impactedJourneys, riskReasons',
+    }),
+    schema: LLM_CHANGE_ANALYSIS_SCHEMA,
+  });
+
+  if (!llmResult) return baseline;
+
+  return {
+    ...baseline,
+    summary: llmResult.summary || baseline.summary,
+    riskLevel: maxRisk(baseline.riskLevel, llmResult.riskLevel),
+    impactedApis: union(baseline.impactedApis, llmResult.impactedApis),
+    impactedPages: union(baseline.impactedPages, llmResult.impactedPages),
+    impactedJourneys: union(baseline.impactedJourneys, llmResult.impactedJourneys),
+    riskReasons: union(baseline.riskReasons, llmResult.riskReasons),
+  };
+}
+
+function analyzeChangeByRules(context: CollectedContext): ChangeAnalysis {
   const changedFiles = context.changedPaths.map(toChangeFile);
   const fullText = `${context.diffText}\n${context.requirementText ?? ''}`.toLowerCase();
-  const highRiskHit = HIGH_RISK_KEYWORDS.some((keyword) => fullText.includes(keyword));
+  const highRiskHits = HIGH_RISK_KEYWORDS.filter((keyword) => fullText.includes(keyword));
+  const highRiskHit = highRiskHits.length > 0;
   const hasFrontend = changedFiles.some((file) => file.role === 'frontend');
   const hasBackend = changedFiles.some((file) => file.role === 'backend');
 
@@ -37,10 +77,14 @@ export function analyzeChange(context: CollectedContext): ChangeAnalysis {
     riskReasons.push('同时影响前端展示与后端计算，需要做跨层一致性验证。');
   }
 
+  if (highRiskHits.length > 0 && riskReasons.length === 0) {
+    riskReasons.push(`命中高风险关键词：${highRiskHits.join(', ')}。`);
+  }
+
   const riskLevel: RiskLevel = highRiskHit || (hasFrontend && hasBackend) ? 'high' : 'medium';
 
   return {
-    summary: '本次变更疑似涉及优惠券、订单金额计算与结算页展示，需要覆盖 API、浏览器、Mock 和观测证据。',
+    summary: buildSummary({ changedFiles, riskLevel, riskReasons, impactedApis: Array.from(impactedApis), impactedPages: Array.from(impactedPages) }),
     riskLevel,
     changedFiles,
     impactedApis: Array.from(impactedApis),
@@ -50,10 +94,35 @@ export function analyzeChange(context: CollectedContext): ChangeAnalysis {
   };
 }
 
+function buildSummary(input: {
+  changedFiles: ChangeFile[];
+  riskLevel: RiskLevel;
+  riskReasons: string[];
+  impactedApis: string[];
+  impactedPages: string[];
+}): string {
+  const paths = input.changedFiles.map((file) => file.path).slice(0, 5).join(', ') || '暂未识别文件';
+  const hasCouponFlow = input.riskReasons.some((reason) => reason.includes('优惠券'));
+  if (hasCouponFlow) {
+    return '本次变更疑似涉及优惠券、订单金额计算与结算页展示，需要覆盖 API、浏览器、Mock 和观测证据。';
+  }
+
+  if (input.riskReasons.length > 0) {
+    return `本次变更影响 ${paths}，风险等级为 ${input.riskLevel}；需要重点验证：${input.riskReasons.join('；')}`;
+  }
+
+  const scope = [
+    input.impactedApis.length ? `接口 ${input.impactedApis.join(', ')}` : undefined,
+    input.impactedPages.length ? `页面 ${input.impactedPages.join(', ')}` : undefined,
+  ].filter(Boolean).join('，');
+
+  return `本次变更影响 ${paths}，未命中内置高风险业务关键词${scope ? `，已识别影响范围：${scope}` : ''}。`;
+}
+
 function toChangeFile(path: string): ChangeFile {
   const lower = path.toLowerCase();
   const role = lower.includes('frontend') || lower.endsWith('.tsx') ? 'frontend'
-    : lower.includes('backend') || lower.includes('service') || lower.includes('controller') ? 'backend'
+    : lower.includes('backend') || lower.includes('service') || lower.includes('controller') || lower.endsWith('.go') ? 'backend'
     : lower.includes('test') || lower.includes('spec') ? 'test'
     : lower.includes('deploy') || lower.includes('chart') || lower.endsWith('.yaml') ? 'deploy'
     : lower.includes('config') || lower.endsWith('.json') ? 'config'
@@ -70,4 +139,18 @@ function toChangeFile(path: string): ChangeFile {
     risk,
     reason: risk === 'high' ? '文件路径命中金额、订单、优惠、支付等高风险关键词。' : `根据路径识别为 ${role} 变更。`,
   };
+}
+
+function maxRisk(left: RiskLevel, right: RiskLevel): RiskLevel {
+  const order: RiskLevel[] = ['low', 'medium', 'high'];
+  return order.indexOf(right) > order.indexOf(left) ? right : left;
+}
+
+function union(left: string[], right: string[]): string[] {
+  return Array.from(new Set([...left, ...right].filter(Boolean)));
+}
+
+function clip(value: string | undefined, maxLength: number): string | undefined {
+  if (!value || value.length <= maxLength) return value;
+  return `${value.slice(0, maxLength)}\n...[truncated]`;
 }

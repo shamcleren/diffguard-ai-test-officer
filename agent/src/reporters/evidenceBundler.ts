@@ -60,6 +60,13 @@ function buildArtifacts(item: TestMatrixItem): EvidenceItem['artifacts'] {
   if (!artifacts.spans && item.evidenceRequired.includes('trace_id')) {
     artifacts.spans = [{ traceId: 'pending-or-dry-run-trace-id', spanName: 'OrderController.preview' }];
   }
+  if (!artifacts.process && item.evidenceRequired.includes('process_log')) {
+    artifacts.process = {
+      command: 'project-native test command',
+      exitCode: -1,
+      stdoutTail: 'pending: no generic static executor configured',
+    };
+  }
 
   return artifacts;
 }

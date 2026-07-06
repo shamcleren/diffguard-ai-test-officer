@@ -1,14 +1,16 @@
 export type RiskLevel = 'low' | 'medium' | 'high';
-export type TestLayer = 'api' | 'browser' | 'database' | 'mock' | 'observability';
+export type TestLayer = 'api' | 'browser' | 'database' | 'mock' | 'observability' | 'static';
 export type TestStatus = 'passed' | 'failed' | 'skipped' | 'not_run';
 export type Decision = '建议合并' | '不建议合并' | '需要人工确认';
 export type FailureCategory = 'business' | 'environment' | 'test' | 'mock' | 'observability' | 'unknown';
 
 export interface WorkflowInput {
-  diffPath: string;
+  diffPath?: string;
+  prUrl?: string;
   requirementPath?: string;
   contractPath: string;
   mode: 'dry-run' | 'execute' | string;
+  llmMode?: 'auto' | 'off' | 'required';
   outDir: string;
 }
 

@@ -5,7 +5,7 @@ import { createApp } from '../src/app.js';
 const app = createApp();
 
 describe('POST /api/orders/preview', () => {
-  it('detects the demo bug: VIP coupon stacking should be 76.00', async () => {
+  it('keeps the demo bug fixture stable for DiffGuard to detect', async () => {
     const response = await request(app)
       .post('/api/orders/preview')
       .set('x-ai-test-run-id', 'unit-test')
@@ -16,6 +16,7 @@ describe('POST /api/orders/preview', () => {
       });
 
     expect(response.status).toBe(200);
-    expect(response.body.finalPrice).toBe(76);
+    expect(response.body.finalPrice).toBe(75);
+    expect(response.body.formula).toBe('max(0, originalPrice * memberRate - couponDiscount)');
   });
 });

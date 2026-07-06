@@ -359,7 +359,7 @@ interface TestMatrixItem {
   source: 'diff' | 'requirement' | 'regression' | 'observability';
   claim: string;
   risk: 'low' | 'medium' | 'high';
-  layers: Array<'api' | 'browser' | 'database' | 'mock' | 'observability'>;
+  layers: Array<'api' | 'browser' | 'database' | 'mock' | 'observability' | 'static'>;
   method: string;
   oracle: string;
   evidenceRequired: string[];

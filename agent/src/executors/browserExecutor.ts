@@ -47,7 +47,7 @@ export async function executeBrowserMatrixItem(input: BrowserExecutorInput): Pro
 
 function runPlaywright(input: { webBaseUrl: string; testRunId: string }): Promise<NonNullable<RuntimeEvidence['process']>> {
   const command = 'npx';
-  const args = ['playwright', 'test', 'tests/e2e/checkout.spec.ts', '--project=chromium'];
+  const args = ['playwright', 'test', 'tests/e2e/checkout-oracle.spec.ts', '--project=chromium'];
 
   return new Promise((resolve) => {
     const child = spawn(command, args, {
@@ -57,6 +57,7 @@ function runPlaywright(input: { webBaseUrl: string; testRunId: string }): Promis
         ...process.env,
         WEB_BASE_URL: input.webBaseUrl,
         AI_TEST_RUN_ID: input.testRunId,
+        PLAYWRIGHT_CHANNEL: process.env.PLAYWRIGHT_CHANNEL ?? 'chrome',
       },
     });
 

@@ -1,17 +1,94 @@
 import type { ChangeAnalysis, DeployContract, TestMatrixItem } from '../types.js';
 import type { CollectedContext } from '../collectors/contextCollector.js';
 import type { MockPlanItem } from './mockDependencyPlanner.js';
+import type { JsonLlmClient } from '../llm/types.js';
+import { safeGenerateJson } from '../llm/safeGenerate.js';
+import { z } from 'zod';
 
 export interface TestMatrixInput {
   context: CollectedContext;
   contract: DeployContract;
   changeAnalysis: ChangeAnalysis;
   mockPlan: MockPlanItem[];
+  llm?: JsonLlmClient;
 }
 
-export function planTestMatrix(input: TestMatrixInput): TestMatrixItem[] {
+const LLM_TEST_MATRIX_SCHEMA = z.object({
+  items: z.array(z.object({
+    id: z.string().min(1),
+    source: z.enum(['diff', 'requirement', 'regression', 'observability']),
+    claim: z.string().min(1),
+    risk: z.enum(['low', 'medium', 'high']),
+    layers: z.array(z.enum(['api', 'browser', 'database', 'mock', 'observability', 'static'])).min(1),
+    method: z.string().min(1),
+    oracle: z.string().min(1),
+    evidenceRequired: z.array(z.string()).default([]),
+  })).default([]),
+});
+
+export async function planTestMatrix(input: TestMatrixInput): Promise<TestMatrixItem[]> {
+  return planTestMatrixWithLlm(input);
+}
+
+export async function planTestMatrixWithLlm(input: TestMatrixInput): Promise<TestMatrixItem[]> {
+  const baseline = planTestMatrixByRules(input);
+  const llmResult = await safeGenerateJson(input.llm, {
+    task: 'test-matrix-planning',
+    systemPrompt: '你是 DiffGuard 的 Test Matrix Planner。只输出当前 executor 可解释的结构化测试矩阵候选项，优先 API/browser/mock/observability 验证。',
+    userPrompt: JSON.stringify({
+      source: input.context.source,
+      changedPaths: input.context.changedPaths,
+      requirementText: clip(input.context.requirementText, 6000),
+      diffText: clip(input.context.diffText, 12000),
+      changeAnalysis: input.changeAnalysis,
+      contract: {
+        app: input.contract.app,
+        entrypoints: input.contract.entrypoints,
+        dependencies: input.contract.dependencies,
+        observability: input.contract.observability,
+      },
+      existingMatrix: baseline.map((item) => ({ id: item.id, claim: item.claim, layers: item.layers })),
+      instruction: '补充 baseline 未覆盖的高价值测试项。不要重复已有矩阵项。',
+    }),
+    schema: LLM_TEST_MATRIX_SCHEMA,
+    maxTokens: 3000,
+  });
+
+  if (!llmResult?.items.length) return baseline;
+
+  const merged = [...baseline];
+  const seen = new Set(merged.map((item) => item.id));
+  for (const item of llmResult.items.slice(0, 8)) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push({ ...item, status: 'not_run' });
+  }
+
+  return merged;
+}
+
+function planTestMatrixByRules(input: TestMatrixInput): TestMatrixItem[] {
   const matrix: TestMatrixItem[] = [];
   const text = `${input.context.diffText}\n${input.context.requirementText ?? ''}`.toLowerCase();
+  const isDemoShopContext = text.includes('coupon')
+    || text.includes('优惠券')
+    || input.context.changedPaths.some((path) => path.startsWith('apps/demo-shop-'));
+
+  if (!isDemoShopContext) {
+    matrix.push({
+      id: 'G-001',
+      source: input.context.source?.type === 'github-pr' ? 'diff' : 'regression',
+      claim: '变更文件需要执行项目原生测试或静态检查，确认受影响模块没有回归。',
+      risk: input.changeAnalysis.riskLevel,
+      layers: ['static'],
+      method: `基于变更文件 ${input.context.changedPaths.slice(0, 5).join(', ') || 'unknown'} 选择项目原生测试命令，例如 go test、pytest、npm test 或 CI 中的等价检查。`,
+      oracle: '项目原生测试命令退出码为 0，且关键变更模块无失败用例。',
+      evidenceRequired: ['process_log'],
+      status: 'not_run',
+    });
+
+    return matrix;
+  }
 
   if (text.includes('coupon') || text.includes('优惠券')) {
     matrix.push({
@@ -92,4 +169,9 @@ export function planTestMatrix(input: TestMatrixInput): TestMatrixItem[] {
   }
 
   return matrix;
+}
+
+function clip(value: string | undefined, maxLength: number): string | undefined {
+  if (!value || value.length <= maxLength) return value;
+  return `${value.slice(0, maxLength)}\n...[truncated]`;
 }

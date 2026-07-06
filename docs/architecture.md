@@ -19,6 +19,25 @@ Agent 节点：
 8. Evidence Bundler
 9. Report Generator
 
+## LLM 边界
+
+```text
+确定性 workflow
+  ├─ 规则基线：无模型也必须可运行
+  ├─ LLM 结构化增强：Change Analyzer / Test Matrix Planner / Failure Analyzer
+  ├─ Schema 校验：只接受结构化 JSON
+  └─ Fallback：auto 模式下模型失败回退规则结果
+```
+
+LLM 不是 workflow 的主人。它只负责补充难以硬编码的语义判断，例如需求验收点、边界场景和失败归因。部署、API 调用、浏览器执行、mock 校验仍然由受控 executor 完成。
+
+## 外部入口
+
+- 本地文件：`--diff` + `--requirement`
+- GitHub PR：`--pr-url https://github.com/<owner>/<repo>/pull/<number>`
+- GitHub PR 列表：`--pr-url https://github.com/<owner>/<repo>/pulls`
+- 本地 codeagent：`LLM_PROVIDER=codeagent` + `CODEAGENT_COMMAND`
+
 ## 运行前
 
 - 输入 PR diff 或需求文档

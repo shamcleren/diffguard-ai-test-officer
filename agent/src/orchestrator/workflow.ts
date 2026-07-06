@@ -12,21 +12,24 @@ import { provisionEnvironment } from '../executors/environmentProvisioner.js';
 import { executeMatrix } from '../executors/matrixExecutor.js';
 import { bundleEvidence } from '../reporters/evidenceBundler.js';
 import { generateReport } from '../reporters/reportGenerator.js';
+import { loadLlmConfig } from '../llm/config.js';
+import { createJsonLlmClient } from '../llm/factory.js';
 
 export async function runWorkflow(input: WorkflowInput): Promise<WorkflowResult> {
   const testRunId = `run-${new Date().toISOString().replace(/[:.]/g, '-')}`;
   await mkdir(input.outDir, { recursive: true });
+  const llm = createJsonLlmClient(await loadLlmConfig({ mode: input.llmMode }));
 
   const context = await collectContext(input);
   const projectDetection = detectProject(context);
   const contract = await resolveDeployContract(input.contractPath);
-  const changeAnalysis = analyzeChange(context);
+  const changeAnalysis = await analyzeChange(context, llm);
   const mockPlan = planMockDependencies(contract, changeAnalysis);
-  const matrix = planTestMatrix({ context, contract, changeAnalysis, mockPlan });
+  const matrix = await planTestMatrix({ context, contract, changeAnalysis, mockPlan, llm });
 
   await provisionEnvironment({ contract, mode: input.mode, testRunId });
-  const executedMatrix = await executeMatrix({ matrix, contract, mode: input.mode, testRunId });
-  const failureAnalysis = analyzeFailures(executedMatrix);
+  const executedMatrix = await executeMatrix({ matrix, contract, context, mode: input.mode, testRunId });
+  const failureAnalysis = await analyzeFailures(executedMatrix, llm);
   const bundle = bundleEvidence({ testRunId, changeAnalysis, matrix: executedMatrix, failureAnalysis });
 
   const detectionPath = join(input.outDir, 'project-detection.json');
@@ -53,6 +56,9 @@ function decide(matrix: Array<{ risk: string; status: string }>): Decision {
 
   const notRunHighRisk = matrix.some((item) => item.risk === 'high' && item.status === 'not_run');
   if (notRunHighRisk) return '需要人工确认';
+
+  const skippedHighRisk = matrix.some((item) => item.risk === 'high' && item.status === 'skipped');
+  if (skippedHighRisk) return '需要人工确认';
 
   return '建议合并';
 }

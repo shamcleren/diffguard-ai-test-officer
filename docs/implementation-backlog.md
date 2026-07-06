@@ -25,7 +25,7 @@
 | P1-005 | Failure Analyzer | analyzer | done | 报告关联失败用例、需求和 `coupon.ts` 代码位置 |
 | P1-006 | PR Comment 输出 | integration | todo | GitHub PR 页面出现测试摘要 |
 | P1-007 | HTML 报告 | reporter | todo | 可视化展示矩阵、失败证据、证据链接 |
-| P1-008 | CLI 参数扩展 | cli | partial | 已有 `--mode execute`，PR URL / commit-range 待实现 |
+| P1-008 | CLI 参数扩展 | cli | partial | 已支持 `--mode execute`、`--llm`、GitHub `--pr-url`；commit-range 待实现 |
 
 ## P2 Backlog
 

@@ -4,6 +4,8 @@
 
 DiffGuard 是一个面向 PR / 需求变更的全链路测试 Agent 原型。它把“理解变更 → 构建测试环境 → 生成测试矩阵 → 执行验证 → 证据采集 → 报告决策”固化成稳定 workflow，而不是一次性 prompt 或脚本集合。
 
+当前实现采用“确定性 workflow + 可选 LLM 结构化增强”的方式：规则分析先生成可复现基线，LLM 只在变更分析、测试矩阵补充和失败归因中增强判断，并且必须通过 schema 校验；模型不可用时会回退到规则结果。
+
 ## 核心闭环
 
 ```text
@@ -15,9 +17,9 @@ ProjectDetected
   ↓
 DeployContractResolved
   ↓
-EnvironmentReady
-  ↓
 TestMatrixGenerated
+  ↓
+EnvironmentReady
   ↓
 ExecutionCompleted
   ↓
@@ -59,6 +61,58 @@ reports/failure-analysis.json
 reports/report.md
 ```
 
+## LLM 配置
+
+DiffGuard 会自动读取仓库根目录 `.env.local`。DeepSeek 使用 OpenAI-compatible Chat Completions API，最小配置：
+
+```bash
+OPENAI_API_KEY=...
+```
+
+可选覆盖：
+
+```bash
+LLM_PROVIDER=deepseek
+LLM_BASE_URL=https://api.deepseek.com
+LLM_MODEL=deepseek-v4-pro
+LLM_ENABLED=true
+```
+
+CLI 支持三种模式：
+
+```bash
+npm run agent -- run --diff examples/pr-diff/coupon-stack.diff --contract ai-test.yaml --llm auto
+npm run agent -- run --diff examples/pr-diff/coupon-stack.diff --contract ai-test.yaml --llm off
+npm run agent -- run --diff examples/pr-diff/coupon-stack.diff --contract ai-test.yaml --llm required
+```
+
+- `auto`：有配置就调用 LLM，失败则回退规则结果。
+- `off`：完全不调用 LLM。
+- `required`：LLM 缺失、请求失败或 schema 校验失败时中断运行。
+
+如果要接本地 codeagent，可设置：
+
+```bash
+LLM_PROVIDER=codeagent
+CODEAGENT_COMMAND="your-codeagent-json-command"
+```
+
+该命令会从 stdin 读取 `{ task, systemPrompt, userPrompt }`，并向 stdout 输出符合 schema 的 JSON。
+
+## GitHub PR 场景
+
+可以直接从 GitHub PR 或 PR 列表 URL 采集 diff 和 PR 描述：
+
+```bash
+npm run agent -- run \
+  --pr-url https://github.com/TencentBlueKing/bkmonitor-datalink/pulls \
+  --contract ai-test.yaml \
+  --mode dry-run \
+  --llm auto
+```
+
+传入 `/pulls` 列表时，DiffGuard 会取当前第一个 open PR 作为场景；传入 `/pull/<number>` 时会固定采集该 PR。公开仓库无需 token；如果遇到 GitHub rate limit，可设置 `GITHUB_TOKEN`。
+
 ## 真实执行版本
 
 先启动示例业务系统和支付 mock：
@@ -74,6 +128,14 @@ npx playwright install chromium
 npm run demo:execute
 cat reports/report.md
 ```
+
+可以单独运行浏览器 E2E：
+
+```bash
+npm run test:e2e
+```
+
+本地默认通过 `PLAYWRIGHT_CHANNEL=chrome` 使用系统 Chrome；如果你已经安装 Playwright bundled Chromium，可覆盖该环境变量。
 
 `demo:execute` 会真实执行：
 

@@ -1,11 +1,14 @@
 import type { DeployContract, TestMatrixItem } from '../types.js';
+import type { CollectedContext } from '../collectors/contextCollector.js';
 import { executeApiMatrixItem } from './apiExecutor.js';
 import { executeBrowserMatrixItem } from './browserExecutor.js';
 import { executeMockMatrixItem } from './mockVerifier.js';
+import { executeNativeProjectMatrixItem } from './nativeProjectExecutor.js';
 
 export async function executeMatrix(input: {
   matrix: TestMatrixItem[];
   contract: DeployContract;
+  context: CollectedContext;
   mode: string;
   testRunId: string;
 }): Promise<TestMatrixItem[]> {
@@ -15,7 +18,7 @@ export async function executeMatrix(input: {
 
   const executed: TestMatrixItem[] = [];
   for (const item of input.matrix) {
-    executed.push(await executeOne({ item, contract: input.contract, testRunId: input.testRunId }));
+    executed.push(await executeOne({ item, contract: input.contract, context: input.context, testRunId: input.testRunId }));
   }
 
   return executed;
@@ -24,9 +27,14 @@ export async function executeMatrix(input: {
 async function executeOne(input: {
   item: TestMatrixItem;
   contract: DeployContract;
+  context: CollectedContext;
   testRunId: string;
 }): Promise<TestMatrixItem> {
   let current = input.item;
+
+  if (current.layers.includes('static')) {
+    current = await executeNativeProjectMatrixItem({ item: current, context: input.context });
+  }
 
   if (current.layers.includes('api')) {
     current = await executeApiMatrixItem({ item: current, contract: input.contract, testRunId: input.testRunId });
@@ -53,6 +61,16 @@ async function executeOne(input: {
 }
 
 function simulate(item: TestMatrixItem): TestMatrixItem {
+  if (item.layers.includes('static')) {
+    return {
+      ...item,
+      status: 'skipped',
+      failureCategory: 'test',
+      failureReason: 'dry-run 已生成项目原生测试建议，但当前版本没有通用静态/单测执行器来运行外部仓库命令。',
+      fixSuggestion: '为目标项目补充 test.command 契约，或接入对应语言的执行器后再自动执行。',
+    };
+  }
+
   if (item.id === 'M-001') {
     return {
       ...item,

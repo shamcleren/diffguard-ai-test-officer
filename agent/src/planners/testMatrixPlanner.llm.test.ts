@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { z } from 'zod';
+import { planTestMatrixWithLlm } from './testMatrixPlanner.js';
+import type { DeployContract } from '../types.js';
+import type { JsonLlmClient } from '../llm/types.js';
+
+test('planTestMatrixWithLlm keeps deterministic matrix and appends validated LLM candidates', async () => {
+  const llm: JsonLlmClient = {
+    enabled: true,
+    async generateJson(input) {
+      return input.schema.parse({
+        items: [{
+          id: 'LLM-001',
+          source: 'requirement',
+          claim: '报警规则变更需要覆盖查询 API 回归。',
+          risk: 'medium',
+          layers: ['api'],
+          method: '调用受影响查询接口并校验响应结构。',
+          oracle: '响应状态为 200 且关键字段存在。',
+          evidenceRequired: ['api_response'],
+        }],
+      }) as z.infer<typeof input.schema>;
+    },
+  };
+
+  const matrix = await planTestMatrixWithLlm({
+    context: {
+      diffText: 'diff --git a/apps/demo-shop-backend/src/coupon.ts b/apps/demo-shop-backend/src/coupon.ts\n+ coupon',
+      requirementText: 'coupon requirement',
+      changedPaths: ['apps/demo-shop-backend/src/coupon.ts'],
+      rawInput: { diffPath: 'diff', contractPath: 'ai-test.yaml', mode: 'dry-run', outDir: 'reports' },
+    },
+    contract: minimalContract(),
+    changeAnalysis: {
+      summary: 'coupon change',
+      riskLevel: 'high',
+      changedFiles: [],
+      impactedApis: ['POST /api/orders/preview'],
+      impactedPages: [],
+      impactedJourneys: [],
+      riskReasons: ['coupon'],
+    },
+    mockPlan: [],
+    llm,
+  });
+
+  assert.ok(matrix.some((item) => item.id === 'M-001'));
+  assert.ok(matrix.some((item) => item.id === 'LLM-001'));
+  assert.equal(matrix.find((item) => item.id === 'LLM-001')?.status, 'not_run');
+});
+
+test('planTestMatrixWithLlm uses generic static checks for non-demo pull requests', async () => {
+  const matrix = await planTestMatrixWithLlm({
+    context: {
+      diffText: 'diff --git a/pkg/query/service.go b/pkg/query/service.go\n+ improve alert query condition',
+      changedPaths: ['pkg/query/service.go'],
+      rawInput: { prUrl: 'https://github.com/TencentBlueKing/bkmonitor-datalink/pull/1', contractPath: 'ai-test.yaml', mode: 'dry-run', outDir: 'reports' },
+      source: { type: 'github-pr', url: 'https://github.com/TencentBlueKing/bkmonitor-datalink/pull/1', title: 'Improve query' },
+    },
+    contract: minimalContract(),
+    changeAnalysis: {
+      summary: 'generic PR',
+      riskLevel: 'medium',
+      changedFiles: [],
+      impactedApis: [],
+      impactedPages: [],
+      impactedJourneys: [],
+      riskReasons: [],
+    },
+    mockPlan: [],
+  });
+
+  assert.deepEqual(matrix.map((item) => item.id), ['G-001']);
+  assert.equal(matrix[0]?.layers[0], 'static');
+  assert.equal(matrix[0]?.status, 'not_run');
+});
+
+function minimalContract(): DeployContract {
+  return {
+    app: { name: 'demo', repoRoot: '.' },
+    deploy: { type: 'docker-compose' },
+    healthCheck: { url: 'http://localhost:3001/health', timeoutSeconds: 30 },
+    entrypoints: { api: { baseUrl: 'http://localhost:3001/api' } },
+  };
+}

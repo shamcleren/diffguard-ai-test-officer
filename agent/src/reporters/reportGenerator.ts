@@ -13,6 +13,7 @@ export function generateReport(input: {
   const failed = input.matrix.filter((item) => item.status === 'failed').length;
   const skipped = input.matrix.filter((item) => item.status === 'skipped').length;
   const notRun = input.matrix.filter((item) => item.status === 'not_run').length;
+  const outDir = input.context.rawInput.outDir;
 
   return `# DiffGuard 测试报告
 
@@ -65,10 +66,10 @@ ${renderFailureAnalysis(input.evidence.failureAnalysis ?? [])}
 ## 证据包
 
 - testRunId: \`${input.evidence.testRunId}\`
-- project detection: \`reports/project-detection.json\`
-- test matrix: \`reports/test-matrix.json\`
-- evidence bundle: \`reports/evidence-bundle.json\`
-- failure analysis: \`reports/failure-analysis.json\`
+- project detection: \`${outDir}/project-detection.json\`
+- test matrix: \`${outDir}/test-matrix.json\`
+- evidence bundle: \`${outDir}/evidence-bundle.json\`
+- failure analysis: \`${outDir}/failure-analysis.json\`
 
 ### 关键证据索引
 
@@ -86,15 +87,11 @@ ${renderEvidenceIndex(input.evidence)}
 
 ### 业务修复建议
 
-1. 明确优惠券与会员折扣的计算顺序，并在后端统一实现。
-2. 结算页不要重复实现价格公式，应统一消费订单预览 API 返回值。
-3. 金额计算增加边界测试：未满门槛、满门槛、VIP、普通用户、金额下限。
+${renderBusinessSuggestions(input)}
 
 ### 可观测性改造建议
 
-1. 所有测试请求注入 \`x-ai-test-run-id\`。
-2. 在金额计算函数日志中记录 originalPrice、couponDiscount、memberDiscount、finalPrice。
-3. 如果接入 OTel，在 OrderPreview、CouponService、PaymentClient span 中写入业务字段。
+${renderObservabilitySuggestions(input)}
 
 ## 可复现命令
 
@@ -158,4 +155,46 @@ function renderEvidenceIndex(bundle: EvidenceBundle): string {
     if (item.artifacts.process) parts.push(`processExit=${String(item.artifacts.process.exitCode ?? '-')}`);
     return `- ${item.caseId}: ${parts.join('; ') || 'no artifact'}`;
   }).join('\n');
+}
+
+function renderBusinessSuggestions(input: {
+  context: CollectedContext;
+  changeAnalysis: ChangeAnalysis;
+}): string {
+  const isDemoShopCoupon = input.changeAnalysis.riskReasons.some((reason) => reason.includes('优惠券'))
+    || input.context.changedPaths.some((path) => path.startsWith('apps/demo-shop-'));
+  if (isDemoShopCoupon) {
+    return [
+      '1. 明确优惠券与会员折扣的计算顺序，并在后端统一实现。',
+      '2. 结算页不要重复实现价格公式，应统一消费订单预览 API 返回值。',
+      '3. 金额计算增加边界测试：未满门槛、满门槛、VIP、普通用户、金额下限。',
+    ].join('\n');
+  }
+
+  return [
+    '1. 为目标仓库补充 `test.command` 或语言执行器契约，让 DiffGuard 可以运行项目原生测试。',
+    '2. 根据变更文件所在模块补齐单元测试、集成测试或静态检查证据。',
+    '3. 对高风险关键词命中的变更增加人工 review gate，避免未验证风险直接合并。',
+  ].join('\n');
+}
+
+function renderObservabilitySuggestions(input: {
+  context: CollectedContext;
+  changeAnalysis: ChangeAnalysis;
+}): string {
+  const isDemoShopCoupon = input.changeAnalysis.riskReasons.some((reason) => reason.includes('优惠券'))
+    || input.context.changedPaths.some((path) => path.startsWith('apps/demo-shop-'));
+  if (isDemoShopCoupon) {
+    return [
+      '1. 所有测试请求注入 `x-ai-test-run-id`。',
+      '2. 在金额计算函数日志中记录 originalPrice、couponDiscount、memberDiscount、finalPrice。',
+      '3. 如果接入 OTel，在 OrderPreview、CouponService、PaymentClient span 中写入业务字段。',
+    ].join('\n');
+  }
+
+  return [
+    '1. 所有自动验证请求或任务执行日志都携带 `x-ai-test-run-id`。',
+    '2. 在受影响模块记录关键输入、输出、错误码和耗时，便于按 PR run 关联证据。',
+    '3. 如果目标系统已接入 OTel，将变更模块、任务名和 PR 编号写入 span attributes。',
+  ].join('\n');
 }

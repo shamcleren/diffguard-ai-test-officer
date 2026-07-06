@@ -20,6 +20,16 @@ Runtime Evidence Bundle
 npm run demo
 ```
 
+### GitHub PR dry-run
+
+```bash
+npm run agent -- run \
+  --pr-url https://github.com/TencentBlueKing/bkmonitor-datalink/pulls \
+  --contract ai-test.yaml \
+  --mode dry-run \
+  --llm auto
+```
+
 ### 真实执行
 
 ```bash
@@ -67,5 +77,5 @@ test-results/**/trace.zip
 
 1. 浏览器 trace 路径目前以 glob 形式记录：`test-results/**/trace.zip`。
 2. OTel collector 查询仍是预留接口，当前只注入 `x-ai-test-run-id` 和 `traceparent`。
-3. PR URL / commit range 输入仍待接入。
+3. commit range 输入仍待接入；GitHub PR URL 已支持。
 4. UI timeline 仍待实现。
