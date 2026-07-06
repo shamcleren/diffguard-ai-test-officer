@@ -10,6 +10,7 @@ export interface CommandResult {
   exitCode: number;
   stdoutTail?: string;
   stderrTail?: string;
+  stage?: 'base' | 'head' | 'test' | 'checkout';
 }
 
 export interface ExecuteNativeProjectInput {
@@ -18,6 +19,12 @@ export interface ExecuteNativeProjectInput {
   runCommand?: (command: string, options: { cwd: string; timeoutMs: number }) => Promise<CommandResult>;
   makeTempDir?: () => Promise<string>;
 }
+
+type NativeCommandContext = Pick<CollectedContext, 'changedPaths' | 'diffText'> & {
+  source?: CollectedContext['source'];
+};
+
+type NativeWorkdirContext = NativeCommandContext & Pick<CollectedContext, 'rawInput'>;
 
 export async function executeNativeProjectMatrixItem(input: ExecuteNativeProjectInput): Promise<TestMatrixItem> {
   if (!input.item.layers.includes('static')) return input.item;
@@ -37,23 +44,67 @@ export async function executeNativeProjectMatrixItem(input: ExecuteNativeProject
   const root = await makeTempDir();
   const repoDir = join(root, 'repo');
 
-  const checkoutCommands = [
-    `git clone --depth 1 https://github.com/${pr.owner}/${pr.repo}.git repo`,
-    `git fetch origin pull/${pr.number}/head:diffguard-pr-${pr.number}`,
-    `git checkout diffguard-pr-${pr.number}`,
-  ];
-
-  for (const [index, command] of checkoutCommands.entries()) {
-    const result = await runCommand(command, { cwd: index === 0 ? root : repoDir, timeoutMs });
-    if (result.exitCode !== 0) {
-      return withFailure(input.item, 'environment', `PR checkout 失败：${command}`, result);
-    }
+  const cloneResult = await runCommandWithRetry(`git clone --depth 1 https://github.com/${pr.owner}/${pr.repo}.git repo`, root, timeoutMs, runCommand);
+  if (cloneResult.exitCode !== 0) {
+    return withFailure(input.item, 'environment', '目标仓库 clone 失败，无法执行项目原生验证。', withStage('checkout', cloneResult));
   }
 
   const nativeTestCommand = selectNativeTestCommand(input.context);
   const testWorkdir = await resolveNativeTestWorkdir(repoDir, input.context);
-  const testCommand = buildIsolatedTestCommand(nativeTestCommand, repoDir, relative(repoDir, testWorkdir) || '.');
-  const result = await runCommand(testCommand, { cwd: testWorkdir, timeoutMs });
+  const relativeWorkdir = relative(repoDir, testWorkdir) || '.';
+
+  if (hasComparableBase(input.context)) {
+    const baseCheckout = await checkoutBaseRef({ context: input.context, repoDir, runCommand, timeoutMs });
+    if (!baseCheckout || baseCheckout.exitCode !== 0) {
+      return withFailure(input.item, 'environment', 'PR base checkout 失败，无法建立可归因的测试基线。', withStage('checkout', baseCheckout ?? missingCommandResult('git checkout base')));
+    }
+
+    const baseCommand = buildIsolatedTestCommand(nativeTestCommand, repoDir, relativeWorkdir);
+    const baseResult = withStage('base', await runCommand(baseCommand, { cwd: testWorkdir, timeoutMs }));
+    await runCommand('git clean -fdx', { cwd: repoDir, timeoutMs });
+
+    const headCheckout = await checkoutHeadRef({ pr, context: input.context, repoDir, runCommand, timeoutMs });
+    if (!headCheckout || headCheckout.exitCode !== 0) {
+      return withFailure(input.item, 'environment', 'PR head checkout 失败，无法执行目标变更验证。', withStage('checkout', headCheckout ?? missingCommandResult('git checkout head')));
+    }
+
+    const headCommand = buildIsolatedTestCommand(nativeTestCommand, repoDir, relativeWorkdir);
+    const headResult = withStage('head', await runCommand(headCommand, { cwd: testWorkdir, timeoutMs }));
+    const runtimeEvidence = appendComparisonEvidence(input.item.runtimeEvidence, baseResult, headResult);
+
+    if (headResult.exitCode === 0) {
+      return { ...input.item, status: 'passed', runtimeEvidence };
+    }
+
+    if (baseResult.exitCode !== 0) {
+      return {
+        ...input.item,
+        status: 'failed',
+        failureCategory: 'baseline',
+        failureReason: `项目原生验证在基线 base 和 PR head 上均失败，不能将失败归因到当前 PR：${nativeTestCommand}。`,
+        fixSuggestion: '先修复目标仓库基线或收窄验证命令；DiffGuard 只能在 base 通过、head 失败时给出 PR 阻断结论。',
+        runtimeEvidence,
+      };
+    }
+
+    return {
+      ...input.item,
+      status: 'failed',
+      failureCategory: 'test',
+      failureReason: `PR head 项目原生验证失败，且 base 通过：${nativeTestCommand} 退出码 ${headResult.exitCode}。`,
+      fixSuggestion: '查看 evidence-bundle.json 中 head 阶段的 process stdout/stderr，修复目标 PR 的原生测试失败后重跑 DiffGuard。',
+      runtimeEvidence,
+    };
+  }
+
+  const headCheckout = await checkoutHeadRef({ pr, context: input.context, repoDir, runCommand, timeoutMs });
+  if (!headCheckout || headCheckout.exitCode !== 0) {
+    const checkoutFailure = headCheckout ?? missingCommandResult('git checkout pull request');
+    return withFailure(input.item, 'environment', `PR checkout 失败：${checkoutFailure.command}`, withStage('checkout', checkoutFailure));
+  }
+
+  const testCommand = buildIsolatedTestCommand(nativeTestCommand, repoDir, relativeWorkdir);
+  const result = withStage('test', await runCommand(testCommand, { cwd: testWorkdir, timeoutMs }));
   const runtimeEvidence = appendProcessEvidence(input.item.runtimeEvidence, result);
 
   if (result.exitCode === 0) {
@@ -70,7 +121,7 @@ export async function executeNativeProjectMatrixItem(input: ExecuteNativeProject
   };
 }
 
-export async function resolveNativeTestWorkdir(repoDir: string, context: Pick<CollectedContext, 'changedPaths' | 'diffText' | 'rawInput'>): Promise<string> {
+export async function resolveNativeTestWorkdir(repoDir: string, context: NativeWorkdirContext): Promise<string> {
   if (!selectNativeTestCommand(context).startsWith('go test ')) return repoDir;
 
   for (const changedPath of context.changedPaths.filter((path) => path.endsWith('.go'))) {
@@ -89,25 +140,96 @@ export async function resolveNativeTestWorkdir(repoDir: string, context: Pick<Co
 
 export function buildIsolatedTestCommand(nativeCommand: string, repoDir: string, relativeWorkdir = '.'): string {
   if (process.env.DIFFGUARD_NATIVE_EXECUTION === 'host') return nativeCommand;
-  if (nativeCommand.startsWith('go test ')) {
+  if (nativeCommand.startsWith('go test ') || /\bgo\s+test\b/.test(nativeCommand)) {
     const image = process.env.DIFFGUARD_GO_IMAGE ?? 'golang:1.23';
-    const containerCommand = nativeCommand.replace(/^go\b/, '/usr/local/go/bin/go');
+    const containerCommand = nativeCommand.startsWith('go test ')
+      ? nativeCommand.replace(/^go\b/, '/usr/local/go/bin/go')
+      : nativeCommand;
     return [
       'docker run --rm',
       '--network bridge',
       '--env HOME=/tmp',
+      '--env PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
       '--env GOCACHE=/tmp/go-cache',
       '--env GOMODCACHE=/tmp/go-mod',
       '--env GOPROXY=https://proxy.golang.org,direct',
       `--volume ${shellArg(`${repoDir}:/work`)}`,
       `--workdir ${shellArg(relativeWorkdir === '.' ? '/work' : `/work/${relativeWorkdir}`)}`,
       image,
-      'bash -lc',
+      'bash -c',
       shellArg(containerCommand),
     ].join(' ');
   }
 
   return nativeCommand;
+}
+
+async function checkoutBaseRef(input: {
+  context: Pick<CollectedContext, 'source'>;
+  repoDir: string;
+  runCommand: ExecuteNativeProjectInput['runCommand'] extends infer T ? NonNullable<T> : never;
+  timeoutMs: number;
+}): Promise<CommandResult | undefined> {
+  const source = input.context.source;
+  if (source?.type !== 'github-pr') return undefined;
+
+  const commands = source.baseSha
+    ? [`git fetch --depth 1 origin ${shellArg(source.baseSha)}`, `git checkout ${shellArg(source.baseSha)}`]
+    : source.baseRef
+      ? [`git fetch --depth 1 origin ${shellArg(source.baseRef)}`, 'git checkout FETCH_HEAD']
+      : [];
+
+  return runSequential(commands, input.repoDir, input.timeoutMs, input.runCommand);
+}
+
+async function checkoutHeadRef(input: {
+  pr: { number: number };
+  context: Pick<CollectedContext, 'source'>;
+  repoDir: string;
+  runCommand: ExecuteNativeProjectInput['runCommand'] extends infer T ? NonNullable<T> : never;
+  timeoutMs: number;
+}): Promise<CommandResult | undefined> {
+  const source = input.context.source;
+  const commands = source?.type === 'github-pr' && source.headSha
+    ? [`git fetch --depth 1 origin pull/${input.pr.number}/head`, `git checkout ${shellArg(source.headSha)}`]
+    : [`git fetch origin pull/${input.pr.number}/head:diffguard-pr-${input.pr.number}`, `git checkout diffguard-pr-${input.pr.number}`];
+
+  return runSequential(commands, input.repoDir, input.timeoutMs, input.runCommand);
+}
+
+async function runSequential(
+  commands: string[],
+  cwd: string,
+  timeoutMs: number,
+  runCommand: NonNullable<ExecuteNativeProjectInput['runCommand']>,
+): Promise<CommandResult | undefined> {
+  let last: CommandResult | undefined;
+  for (const command of commands) {
+    last = await runCommandWithRetry(command, cwd, timeoutMs, runCommand);
+    if (last.exitCode !== 0) return last;
+  }
+  return last;
+}
+
+async function runCommandWithRetry(
+  command: string,
+  cwd: string,
+  timeoutMs: number,
+  runCommand: NonNullable<ExecuteNativeProjectInput['runCommand']>,
+): Promise<CommandResult> {
+  let result = await runCommand(command, { cwd, timeoutMs });
+  for (let attempt = 1; attempt < 3 && isRetryableGitNetworkFailure(result); attempt += 1) {
+    result = await runCommand(command, { cwd, timeoutMs });
+  }
+  return result;
+}
+
+function isRetryableGitNetworkFailure(result: CommandResult): boolean {
+  if (result.exitCode === 0) return false;
+  if (!/^git (clone|fetch)\b/.test(result.command)) return false;
+
+  const output = `${result.stderrTail ?? ''}\n${result.stdoutTail ?? ''}`;
+  return /(tlsv1 alert protocol version|LibreSSL|SSL routines|connection reset|connection refused|timed? out|early EOF|RPC failed|Could not resolve host|Failed to connect|HTTP\/2 stream)/i.test(output);
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -119,15 +241,23 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-export function selectNativeTestCommand(context: Pick<CollectedContext, 'changedPaths' | 'diffText'>): string {
+export function selectNativeTestCommand(context: NativeCommandContext): string {
   const explicit = process.env.DIFFGUARD_NATIVE_TEST_COMMAND;
   if (explicit) return explicit;
+
+  if (context.source?.type === 'github-pr' && context.source.validationCommands?.length) {
+    return context.source.validationCommands.map((command) => `(${command})`).join(' && ');
+  }
 
   const text = `${context.changedPaths.join('\n')}\n${context.diffText}`;
   if (/\.go\b|go\.mod\b/.test(text)) return 'go test ./...';
   if (/package\.json\b|\.tsx?\b/.test(text)) return 'npm test';
   if (/pyproject\.toml\b|requirements\.txt\b|\.py\b/.test(text)) return 'pytest';
   return 'make test';
+}
+
+function hasComparableBase(context: Pick<CollectedContext, 'source'>): boolean {
+  return context.source?.type === 'github-pr' && Boolean(context.source.baseSha || context.source.baseRef);
 }
 
 function parseGitHubPullRequestUrl(value: string | undefined): { owner: string; repo: string; number: number } | undefined {
@@ -191,6 +321,26 @@ function appendProcessEvidence(evidence: RuntimeEvidence | undefined, process: C
   return {
     ...evidence,
     process,
+  };
+}
+
+function appendComparisonEvidence(evidence: RuntimeEvidence | undefined, base: CommandResult, head: CommandResult): RuntimeEvidence {
+  return {
+    ...evidence,
+    process: head,
+    processes: [...(evidence?.processes ?? []), base, head],
+  };
+}
+
+function withStage(stage: CommandResult['stage'], result: CommandResult): CommandResult {
+  return { ...result, stage };
+}
+
+function missingCommandResult(command: string): CommandResult {
+  return {
+    command,
+    exitCode: 1,
+    stderrTail: 'checkout command was not produced',
   };
 }
 

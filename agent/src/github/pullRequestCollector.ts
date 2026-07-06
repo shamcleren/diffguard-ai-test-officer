@@ -8,18 +8,41 @@ export interface GitHubPullRequestContext {
   title: string;
   requirementText: string;
   diffText: string;
+  baseRef?: string;
+  baseSha?: string;
+  headSha?: string;
+  validationCommands: string[];
 }
 
 export interface PullRequestCollectorOptions {
   fetchImpl?: typeof fetch;
   apiBaseUrl?: string;
   token?: string;
+  ghPrView?: (prUrl: string) => Promise<GitHubCliPullRequestSummary>;
+  ghPrDiff?: (prUrl: string) => Promise<string>;
 }
 
 interface PullRequestSummary {
   number: number;
   title?: string;
   body?: string | null;
+  base?: {
+    ref?: string;
+    sha?: string;
+  };
+  head?: {
+    ref?: string;
+    sha?: string;
+  };
+}
+
+interface GitHubCliPullRequestSummary {
+  number: number;
+  title?: string;
+  body?: string | null;
+  baseRefName?: string;
+  baseRefOid?: string;
+  headRefOid?: string;
 }
 
 export async function collectGitHubPullRequest(
@@ -38,21 +61,55 @@ export async function collectGitHubPullRequest(
   }
   const number = parsed.number ?? fallback?.number;
   if (!number) throw new Error(`Unable to resolve pull request number for ${prUrl}`);
-  const details = await fetchPullDetails({ ...parsed, number, fetchImpl, apiBaseUrl, token })
+  const resolvedPrUrl = `https://github.com/${parsed.owner}/${parsed.repo}/pull/${number}`;
+  const details: PullRequestSummary = await fetchPullDetails({ ...parsed, number, fetchImpl, apiBaseUrl, token })
+    .catch(() => fetchPullDetailsWithGh(resolvedPrUrl, options.ghPrView))
     .catch(() => ({ number, title: fallback?.title, body: '' }));
-  const diffText = await fetchText(`https://github.com/${parsed.owner}/${parsed.repo}/pull/${number}.diff`, fetchImpl);
+  const diffText = await fetchText(`${resolvedPrUrl}.diff`, fetchImpl)
+    .catch(() => fetchPullDiffWithGh(resolvedPrUrl, options.ghPrDiff));
   const title = details.title ?? `Pull request ${number}`;
   const body = details.body?.trim();
+  const validationCommands = extractValidationCommands(body);
 
   return {
     owner: parsed.owner,
     repo: parsed.repo,
     number,
-    url: `https://github.com/${parsed.owner}/${parsed.repo}/pull/${number}`,
+    url: resolvedPrUrl,
     title,
     requirementText: body ? `# GitHub PR #${number}: ${title}\n\n${body}` : `# GitHub PR #${number}: ${title}`,
     diffText,
+    baseRef: details.base?.ref,
+    baseSha: details.base?.sha,
+    headSha: details.head?.sha,
+    validationCommands,
   };
+}
+
+async function fetchPullDetailsWithGh(
+  prUrl: string,
+  ghPrView: PullRequestCollectorOptions['ghPrView'] = ghPrViewJson,
+): Promise<PullRequestSummary> {
+  const details = await ghPrView(prUrl);
+  return {
+    number: details.number,
+    title: details.title,
+    body: details.body,
+    base: {
+      ref: details.baseRefName,
+      sha: details.baseRefOid,
+    },
+    head: {
+      sha: details.headRefOid,
+    },
+  };
+}
+
+async function fetchPullDiffWithGh(
+  prUrl: string,
+  ghPrDiff: PullRequestCollectorOptions['ghPrDiff'] = ghPrDiffPatch,
+): Promise<string> {
+  return ghPrDiff(prUrl);
 }
 
 function parseGitHubPullRequestUrl(url: string): { owner: string; repo: string; number?: number } {
@@ -162,6 +219,113 @@ function curlText(url: string): Promise<string> {
   });
 }
 
+function ghPrViewJson(url: string): Promise<GitHubCliPullRequestSummary> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('gh', [
+      'pr',
+      'view',
+      url,
+      '--json',
+      'title,body,baseRefName,baseRefOid,headRefOid,number',
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) {
+        reject(new Error(`gh pr view failed with ${code}: ${stderr.slice(0, 500)}`));
+        return;
+      }
+
+      try {
+        resolve(JSON.parse(stdout) as GitHubCliPullRequestSummary);
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
+}
+
+function ghPrDiffPatch(url: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('gh', ['pr', 'diff', url, '--patch'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve(stdout);
+      else reject(new Error(`gh pr diff failed with ${code}: ${stderr.slice(0, 500)}`));
+    });
+  });
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractValidationCommands(body: string | undefined): string[] {
+  if (!body) return [];
+
+  const lines = body.split(/\r?\n/);
+  const commands: string[] = [];
+  let inValidationSection = false;
+  let inFence = false;
+
+  for (const line of lines) {
+    const heading = line.match(/^#{1,6}\s*(.+?)\s*$/);
+    if (heading) {
+      if (inValidationSection) break;
+      inValidationSection = isValidationHeading(heading[1] ?? '');
+      continue;
+    }
+
+    if (!inValidationSection) continue;
+
+    if (/^```/.test(line.trim())) {
+      inFence = !inFence;
+      continue;
+    }
+
+    const command = normalizeValidationCommand(line);
+    if (!command) continue;
+    if (inFence || looksLikeValidationCommand(command)) commands.push(command);
+  }
+
+  return Array.from(new Set(commands));
+}
+
+function isValidationHeading(value: string): boolean {
+  return /(验证|测试|verification|validate|validation|test)/i.test(value);
+}
+
+function normalizeValidationCommand(line: string): string | undefined {
+  const command = line
+    .trim()
+    .replace(/^[-*]\s+/, '')
+    .replace(/^\d+[.)]\s+/, '')
+    .replace(/^`(.+)`$/, '$1')
+    .trim();
+
+  if (!command || command.startsWith('#')) return undefined;
+  if (/^```/.test(command)) return undefined;
+  if (/^[\u4e00-\u9fff]/.test(command)) return undefined;
+  return command;
+}
+
+function looksLikeValidationCommand(command: string): boolean {
+  return /^(cd|git diff --check|go test|GOOS=|CGO_ENABLED=|npm |pnpm |yarn |pytest|python -m pytest|make test|uv run)/.test(command);
 }

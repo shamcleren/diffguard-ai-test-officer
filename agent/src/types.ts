@@ -2,7 +2,7 @@ export type RiskLevel = 'low' | 'medium' | 'high';
 export type TestLayer = 'api' | 'browser' | 'database' | 'mock' | 'observability' | 'static';
 export type TestStatus = 'passed' | 'failed' | 'skipped' | 'not_run';
 export type Decision = '建议合并' | '不建议合并' | '需要人工确认';
-export type FailureCategory = 'business' | 'environment' | 'test' | 'mock' | 'observability' | 'unknown';
+export type FailureCategory = 'business' | 'environment' | 'test' | 'mock' | 'observability' | 'baseline' | 'unknown';
 
 export interface WorkflowInput {
   diffPath?: string;
@@ -65,6 +65,14 @@ export interface DeployContract {
   test?: Record<string, unknown>;
 }
 
+export interface RuntimeProcessEvidence {
+  command: string;
+  exitCode: number;
+  stdoutTail?: string;
+  stderrTail?: string;
+  stage?: 'base' | 'head' | 'test' | 'checkout';
+}
+
 export interface RuntimeEvidence {
   apiCalls?: Array<{
     name?: string;
@@ -80,12 +88,8 @@ export interface RuntimeEvidence {
   logs?: Array<Record<string, unknown>>;
   spans?: Array<Record<string, unknown>>;
   files?: Array<{ kind: 'screenshot' | 'trace' | 'video' | 'report' | 'other'; path: string }>;
-  process?: {
-    command: string;
-    exitCode: number;
-    stdoutTail?: string;
-    stderrTail?: string;
-  };
+  process?: RuntimeProcessEvidence;
+  processes?: RuntimeProcessEvidence[];
 }
 
 export interface TestMatrixItem {
@@ -116,7 +120,8 @@ export interface EvidenceItem {
     mockRequests?: Array<Record<string, unknown>>;
     spans?: Array<Record<string, unknown>>;
     files?: Array<Record<string, unknown>>;
-    process?: Record<string, unknown>;
+    process?: RuntimeProcessEvidence;
+    processes?: RuntimeProcessEvidence[];
   };
   notes?: string[];
 }

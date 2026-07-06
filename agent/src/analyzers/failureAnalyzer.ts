@@ -6,7 +6,7 @@ import { z } from 'zod';
 const LLM_FAILURE_ANALYSIS_SCHEMA = z.object({
   items: z.array(z.object({
     caseId: z.string().min(1),
-    category: z.enum(['business', 'environment', 'test', 'mock', 'observability', 'unknown']),
+    category: z.enum(['business', 'environment', 'test', 'mock', 'observability', 'baseline', 'unknown']),
     conclusion: z.string().min(1),
     evidence: z.array(z.string()).default([]),
     suspectedFiles: z.array(z.string()).default([]),

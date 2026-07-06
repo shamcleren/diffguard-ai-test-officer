@@ -32,6 +32,7 @@ function buildArtifacts(item: TestMatrixItem): EvidenceItem['artifacts'] {
     spans: runtime?.spans,
     files: runtime?.files,
     process: runtime?.process,
+    processes: runtime?.processes,
   };
 
   const screenshotFiles = runtime?.files?.filter((file) => file.kind === 'screenshot').map((file) => file.path) ?? [];

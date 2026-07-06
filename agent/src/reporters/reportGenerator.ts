@@ -153,6 +153,7 @@ function renderEvidenceIndex(bundle: EvidenceBundle): string {
     if (item.artifacts.video) parts.push(`video=${item.artifacts.video}`);
     if (item.artifacts.mockRequests?.length) parts.push(`mockRequests=${item.artifacts.mockRequests.length}`);
     if (item.artifacts.process) parts.push(`processExit=${String(item.artifacts.process.exitCode ?? '-')}`);
+    if (item.artifacts.processes?.length) parts.push(`processes=${item.artifacts.processes.length}`);
     return `- ${item.caseId}: ${parts.join('; ') || 'no artifact'}`;
   }).join('\n');
 }

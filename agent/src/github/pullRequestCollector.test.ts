@@ -27,15 +27,37 @@ test('collectGitHubPullRequest accepts a concrete pull request URL', async () =>
   const result = await collectGitHubPullRequest('https://github.com/TencentBlueKing/bkmonitor-datalink/pull/7', {
     fetchImpl: async (url) => {
       if (String(url).endsWith('/pulls/7')) {
-        return jsonResponse({ number: 7, title: 'Improve query', body: '' });
+        return jsonResponse({
+          number: 7,
+          title: 'Improve query',
+          body: [
+            '## 验证',
+            '```bash',
+            'git diff --check',
+            'cd pkg/bkmonitorbeat && go test ./tasks ./tasks/selfstats ./tasks/dmesg',
+            'cd pkg/bkmonitorbeat && GOOS=linux go test -c ./tasks/timesync',
+            '```',
+          ].join('\n'),
+          base: { ref: 'master', sha: 'base-sha' },
+          head: { ref: 'fix-query', sha: 'head-sha' },
+        });
       }
       return textResponse('diff --git a/a.go b/a.go\n');
     },
   });
 
   assert.equal(result.number, 7);
-  assert.equal(result.requirementText, '# GitHub PR #7: Improve query');
+  assert.match(result.requirementText, /# GitHub PR #7: Improve query/);
+  assert.match(result.requirementText, /cd pkg\/bkmonitorbeat && go test/);
   assert.equal(result.diffText, 'diff --git a/a.go b/a.go\n');
+  assert.equal(result.baseRef, 'master');
+  assert.equal(result.baseSha, 'base-sha');
+  assert.equal(result.headSha, 'head-sha');
+  assert.deepEqual(result.validationCommands, [
+    'git diff --check',
+    'cd pkg/bkmonitorbeat && go test ./tasks ./tasks/selfstats ./tasks/dmesg',
+    'cd pkg/bkmonitorbeat && GOOS=linux go test -c ./tasks/timesync',
+  ]);
 });
 
 test('collectGitHubPullRequest falls back to pulls HTML when GitHub API is rate limited', async () => {
@@ -50,11 +72,65 @@ test('collectGitHubPullRequest falls back to pulls HTML when GitHub API is rate 
       }
       return textResponse('diff --git a/pkg/collector.go b/pkg/collector.go\n');
     },
+    ghPrView: async () => {
+      throw new Error('gh unavailable');
+    },
   });
 
   assert.equal(result.number, 99);
   assert.equal(result.title, 'Improve collector');
   assert.equal(result.diffText, 'diff --git a/pkg/collector.go b/pkg/collector.go\n');
+});
+
+test('collectGitHubPullRequest falls back to gh pr view for rate-limited pull details', async () => {
+  const result = await collectGitHubPullRequest('https://github.com/TencentBlueKing/bkmonitor-datalink/pull/1389', {
+    fetchImpl: async (url) => {
+      const value = String(url);
+      if (value.endsWith('/pulls/1389')) return new Response('rate limited', { status: 403 });
+      return textResponse('diff --git a/pkg/bkmonitorbeat/tasks/dmesg/event.go b/pkg/bkmonitorbeat/tasks/dmesg/event.go\n');
+    },
+    ghPrView: async () => ({
+      number: 1389,
+      title: 'fix: 补齐 system_base 主机目标云区域维度 --story=135843866',
+      body: [
+        '## 变更说明',
+        '- change',
+        '',
+        '## 验证',
+        '- git diff --check',
+        '- cd pkg/bkmonitorbeat && go test ./tasks ./tasks/selfstats ./tasks/dmesg',
+        '- cd pkg/bkmonitorbeat && GOOS=windows go test -c ./tasks/timesync',
+      ].join('\n'),
+      baseRefName: 'master',
+      baseRefOid: 'base-sha',
+      headRefOid: 'head-sha',
+    }),
+  });
+
+  assert.equal(result.title, 'fix: 补齐 system_base 主机目标云区域维度 --story=135843866');
+  assert.equal(result.baseRef, 'master');
+  assert.equal(result.baseSha, 'base-sha');
+  assert.equal(result.headSha, 'head-sha');
+  assert.deepEqual(result.validationCommands, [
+    'git diff --check',
+    'cd pkg/bkmonitorbeat && go test ./tasks ./tasks/selfstats ./tasks/dmesg',
+    'cd pkg/bkmonitorbeat && GOOS=windows go test -c ./tasks/timesync',
+  ]);
+});
+
+test('collectGitHubPullRequest falls back to gh pr diff when diff download fails', async () => {
+  const result = await collectGitHubPullRequest('https://github.com/TencentBlueKing/bkmonitor-datalink/pull/8', {
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/pulls/8')) {
+        return jsonResponse({ number: 8, title: 'Improve diff', body: '', base: { ref: 'master', sha: 'base' }, head: { sha: 'head' } });
+      }
+      return new Response('diff unavailable', { status: 503 });
+    },
+    ghPrDiff: async () => 'diff --git a/pkg/fallback.go b/pkg/fallback.go\n',
+  });
+
+  assert.equal(result.diffText, 'diff --git a/pkg/fallback.go b/pkg/fallback.go\n');
+  assert.deepEqual(result.validationCommands, []);
 });
 
 function jsonResponse(value: unknown): Response {

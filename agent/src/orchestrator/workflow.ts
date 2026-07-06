@@ -50,9 +50,12 @@ export async function runWorkflow(input: WorkflowInput): Promise<WorkflowResult>
   return { decision, reportPath, evidencePath };
 }
 
-function decide(matrix: Array<{ risk: string; status: string }>): Decision {
-  const highRiskFailures = matrix.some((item) => item.risk === 'high' && item.status === 'failed');
-  if (highRiskFailures) return '不建议合并';
+export function decide(matrix: Array<{ risk: string; status: string; failureCategory?: string }>): Decision {
+  const highRiskFailures = matrix.filter((item) => item.risk === 'high' && item.status === 'failed');
+  const prAttributableFailures = highRiskFailures.some((item) => isPrAttributableFailure(item.failureCategory));
+  if (prAttributableFailures) return '不建议合并';
+
+  if (highRiskFailures.length > 0) return '需要人工确认';
 
   const notRunHighRisk = matrix.some((item) => item.risk === 'high' && item.status === 'not_run');
   if (notRunHighRisk) return '需要人工确认';
@@ -61,4 +64,8 @@ function decide(matrix: Array<{ risk: string; status: string }>): Decision {
   if (skippedHighRisk) return '需要人工确认';
 
   return '建议合并';
+}
+
+function isPrAttributableFailure(category: string | undefined): boolean {
+  return category === 'business' || category === 'test' || category === 'mock' || category === 'observability';
 }

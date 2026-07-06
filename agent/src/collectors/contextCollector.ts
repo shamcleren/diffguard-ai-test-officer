@@ -11,6 +11,10 @@ export interface CollectedContext {
     type: 'file' | 'github-pr';
     url?: string;
     title?: string;
+    baseRef?: string;
+    baseSha?: string;
+    headSha?: string;
+    validationCommands?: string[];
   };
 }
 
@@ -34,6 +38,16 @@ export async function collectContext(input: WorkflowInput): Promise<CollectedCon
     requirementText,
     changedPaths,
     rawInput: input,
-    source: prContext ? { type: 'github-pr', url: prContext.url, title: prContext.title } : { type: 'file' },
+    source: prContext
+      ? {
+          type: 'github-pr',
+          url: prContext.url,
+          title: prContext.title,
+          baseRef: prContext.baseRef,
+          baseSha: prContext.baseSha,
+          headSha: prContext.headSha,
+          validationCommands: prContext.validationCommands,
+        }
+      : { type: 'file' },
   };
 }
