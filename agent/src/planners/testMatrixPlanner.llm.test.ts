@@ -50,6 +50,58 @@ test('planTestMatrixWithLlm keeps deterministic matrix and appends validated LLM
   assert.equal(matrix.find((item) => item.id === 'LLM-001')?.status, 'not_run');
 });
 
+test('planTestMatrixWithLlm accepts executable native commands planned by LLM', async () => {
+  const llm: JsonLlmClient = {
+    enabled: true,
+    async generateJson(input) {
+      return input.schema.parse({
+        items: [{
+          id: 'LLM-GW-001',
+          source: 'diff',
+          claim: 'BKSecAI gateway changes require focused gateway service tests.',
+          risk: 'high',
+          layers: ['static'],
+          method: 'Run focused pytest tests in the changed gateway module.',
+          oracle: 'pytest exits 0 on both base and head.',
+          evidenceRequired: ['process_log'],
+          commands: ['uv run pytest tests/test_services.py tests/test_gateway_server_utils.py'],
+          workdir: 'src/gateway',
+          env: {
+            MYSQL_HOST: 'host.docker.internal',
+            MYSQL_PORT: '3307',
+          },
+        }],
+      }) as z.infer<typeof input.schema>;
+    },
+  };
+
+  const matrix = await planTestMatrixWithLlm({
+    context: {
+      diffText: 'diff --git a/src/gateway/aidev_gateway/services.py b/src/gateway/aidev_gateway/services.py\n+ bkaisec',
+      changedPaths: ['src/gateway/aidev_gateway/services.py', 'src/gateway/tests/test_services.py'],
+      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'dry-run', outDir: 'reports' },
+      source: { type: 'gitlab-mr', url: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', title: 'BKSecAI' },
+    },
+    contract: minimalContract(),
+    changeAnalysis: {
+      summary: 'gateway change',
+      riskLevel: 'high',
+      changedFiles: [],
+      impactedApis: [],
+      impactedPages: [],
+      impactedJourneys: [],
+      riskReasons: ['gateway routing'],
+    },
+    mockPlan: [],
+    llm,
+  });
+
+  const item = matrix.find((entry) => entry.id === 'LLM-GW-001');
+  assert.deepEqual(item?.commands, ['uv run pytest tests/test_services.py tests/test_gateway_server_utils.py']);
+  assert.equal(item?.workdir, 'src/gateway');
+  assert.deepEqual(item?.env, { MYSQL_HOST: 'host.docker.internal', MYSQL_PORT: '3307' });
+});
+
 test('planTestMatrixWithLlm uses generic static checks for non-demo pull requests', async () => {
   const matrix = await planTestMatrixWithLlm({
     context: {

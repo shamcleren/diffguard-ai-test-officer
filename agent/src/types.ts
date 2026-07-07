@@ -101,6 +101,9 @@ export interface TestMatrixItem {
   method: string;
   oracle: string;
   evidenceRequired: string[];
+  commands?: string[];
+  workdir?: string;
+  env?: Record<string, string>;
   status: TestStatus;
   failureReason?: string;
   failureCategory?: FailureCategory;

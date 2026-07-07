@@ -23,6 +23,9 @@ const LLM_TEST_MATRIX_SCHEMA = z.object({
     method: z.string().min(1),
     oracle: z.string().min(1),
     evidenceRequired: z.array(z.string()).default([]),
+    commands: z.array(z.string().min(1)).optional(),
+    workdir: z.string().min(1).optional(),
+    env: z.record(z.string().regex(/^[A-Z_][A-Z0-9_]*$/), z.string()).optional(),
   })).default([]),
 });
 
@@ -34,7 +37,7 @@ export async function planTestMatrixWithLlm(input: TestMatrixInput): Promise<Tes
   const baseline = planTestMatrixByRules(input);
   const llmResult = await safeGenerateJson(input.llm, {
     task: 'test-matrix-planning',
-    systemPrompt: '你是 DiffGuard 的 Test Matrix Planner。只输出当前 executor 可解释的结构化测试矩阵候选项，优先 API/browser/mock/observability 验证。',
+    systemPrompt: '你是 DiffGuard 的 Test Matrix Planner。只输出当前 executor 可解释的结构化测试矩阵候选项。即使仓库没有显式 e2e 或 Playwright 脚本，也要基于 diff 规划应验证的 API/browser/mock/observability/static 场景；static 项可以提供 commands/workdir/env 交给项目原生执行器在隔离沙箱中运行。',
     userPrompt: JSON.stringify({
       source: input.context.source,
       changedPaths: input.context.changedPaths,

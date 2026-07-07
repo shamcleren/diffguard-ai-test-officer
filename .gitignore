@@ -8,6 +8,7 @@ reports/*.json
 reports/report.md
 reports/bkmonitor-pr/
 reports/bkmonitor-*/
+reports/mr*/
 reports/*.zip
 reports/*.webm
 reports/*.png

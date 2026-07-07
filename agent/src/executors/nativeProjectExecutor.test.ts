@@ -81,6 +81,196 @@ test('buildIsolatedTestCommand keeps go available for PR body commands', () => {
   assert.match(command, /cd pkg\/bkmonitorbeat && go test \.\/tasks/);
 });
 
+test('buildIsolatedTestCommand runs uv pytest commands inside a Python sandbox', () => {
+  const command = buildIsolatedTestCommand(
+    'uv run pytest tests/test_services.py',
+    '/tmp/repo',
+    'src/gateway',
+    { MYSQL_HOST: 'host.docker.internal', MYSQL_PORT: '3307' },
+  );
+
+  assert.match(command, /^docker run --rm /);
+  assert.match(command, /ghcr\.io\/astral-sh\/uv:python3\.11-bookworm/);
+  assert.match(command, /--workdir \/work\/src\/gateway/);
+  assert.match(command, /--env MYSQL_HOST/);
+  assert.match(command, /--env MYSQL_PORT/);
+  assert.match(command, /uv run pytest tests\/test_services\.py/);
+});
+
+test('selectNativeTestCommand chooses focused pytest files under the detected Python project root', () => {
+  const command = selectNativeTestCommand({
+    diffText: '',
+    changedPaths: [
+      'src/gateway/aidev_gateway/services.py',
+      'src/gateway/tests/test_services.py',
+      'src/gateway/tests/test_gateway_server_utils.py',
+    ],
+  }, 'src/gateway');
+
+  assert.equal(command, 'uv run pytest tests/test_services.py tests/test_gateway_server_utils.py');
+});
+
+test('executeNativeProjectMatrixItem checks out a GitLab MR and runs matrix commands on base and head', async () => {
+  const commands: string[] = [];
+  const item = await executeNativeProjectMatrixItem({
+    item: {
+      ...staticItem(),
+      commands: ['uv run pytest tests/test_services.py'],
+      workdir: 'src/gateway',
+    },
+    context: {
+      diffText: 'diff --git a/src/gateway/aidev_gateway/services.py b/src/gateway/aidev_gateway/services.py',
+      changedPaths: ['src/gateway/aidev_gateway/services.py', 'src/gateway/tests/test_services.py'],
+      rawInput: {
+        prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',
+        contractPath: 'ai-test.yaml',
+        mode: 'execute',
+        outDir: 'reports',
+      },
+      source: {
+        type: 'gitlab-mr',
+        url: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',
+        title: 'BKSecAI',
+        cloneUrl: 'https://git.woa.com/bkdevtool/bk-aidev.git',
+        baseRef: '2.2.2',
+        headRef: 'dev/1070093903135652903-bkaisec-sensitive-switch',
+        baseSha: 'base-sha',
+        headSha: 'head-sha',
+      },
+    },
+    runCommand: async (command) => {
+      commands.push(command);
+      return { command, exitCode: 0, stdoutTail: '', stderrTail: '' };
+    },
+    makeTempDir: async () => '/tmp/diffguard-gitlab-test',
+  });
+
+  assert.deepEqual(commands, [
+    'git clone --no-checkout https://git.woa.com/bkdevtool/bk-aidev.git repo',
+    'git fetch --depth 1 origin 2.2.2',
+    'git checkout base-sha',
+    "docker run --rm --network bridge --env HOME=/tmp --volume /tmp/diffguard-gitlab-test/repo:/work --workdir /work/src/gateway ghcr.io/astral-sh/uv:python3.11-bookworm bash -c 'uv run pytest tests/test_services.py'",
+    'git clean -fdx',
+    'git fetch --depth 1 origin dev/1070093903135652903-bkaisec-sensitive-switch',
+    'git checkout head-sha',
+    "docker run --rm --network bridge --env HOME=/tmp --volume /tmp/diffguard-gitlab-test/repo:/work --workdir /work/src/gateway ghcr.io/astral-sh/uv:python3.11-bookworm bash -c 'uv run pytest tests/test_services.py'",
+  ]);
+  assert.equal(item.status, 'passed');
+  assert.equal(item.runtimeEvidence?.processes?.length, 2);
+  assert.equal(item.runtimeEvidence?.processes?.[0]?.stage, 'base');
+  assert.equal(item.runtimeEvidence?.processes?.[1]?.stage, 'head');
+});
+
+test('executeNativeProjectMatrixItem checks out GitLab head before detecting Python workdir', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-gitlab-detect-'));
+  await mkdir(join(root, 'repo/src/gateway/tests'), { recursive: true });
+  await writeFile(join(root, 'repo/src/gateway/pyproject.toml'), '[project]\nname = "gateway"\n');
+  const commands: string[] = [];
+
+  const item = await executeNativeProjectMatrixItem({
+    item: staticItem(),
+    context: {
+      diffText: 'diff --git a/src/gateway/aidev_gateway/services.py b/src/gateway/aidev_gateway/services.py',
+      changedPaths: ['src/gateway/aidev_gateway/services.py', 'src/gateway/tests/test_services.py'],
+      rawInput: {
+        prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',
+        contractPath: 'ai-test.yaml',
+        mode: 'execute',
+        outDir: 'reports',
+      },
+      source: {
+        type: 'gitlab-mr',
+        url: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',
+        title: 'BKSecAI',
+        cloneUrl: 'https://git.woa.com/bkdevtool/bk-aidev.git',
+        baseRef: '2.2.2',
+        headRef: 'dev/story',
+        baseSha: 'base-sha',
+        headSha: 'head-sha',
+      },
+    },
+    runCommand: async (command) => {
+      commands.push(command);
+      return { command, exitCode: 0, stdoutTail: '', stderrTail: '' };
+    },
+    makeTempDir: async () => root,
+  });
+
+  assert.deepEqual(commands, [
+    'git clone --no-checkout https://git.woa.com/bkdevtool/bk-aidev.git repo',
+    'git fetch --depth 1 origin dev/story',
+    'git checkout head-sha',
+    'git fetch --depth 1 origin 2.2.2',
+    'git checkout base-sha',
+    `docker run --rm --network bridge --env HOME=/tmp --volume ${root}/repo:/work --workdir /work/src/gateway ghcr.io/astral-sh/uv:python3.11-bookworm bash -c 'uv run pytest tests/test_services.py'`,
+    'git clean -fdx',
+    'git fetch --depth 1 origin dev/story',
+    'git checkout head-sha',
+    `docker run --rm --network bridge --env HOME=/tmp --volume ${root}/repo:/work --workdir /work/src/gateway ghcr.io/astral-sh/uv:python3.11-bookworm bash -c 'uv run pytest tests/test_services.py'`,
+  ]);
+  assert.equal(item.status, 'passed');
+});
+
+test('executeNativeProjectMatrixItem provisions isolated MySQL env for Django tests without leaking values in command', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-gitlab-mysql-'));
+  await mkdir(join(root, 'repo/src/gateway/config'), { recursive: true });
+  await mkdir(join(root, 'repo/src/gateway/tests'), { recursive: true });
+  await writeFile(join(root, 'repo/src/gateway/pyproject.toml'), '[project]\nname = "gateway"\n');
+  await writeFile(join(root, 'repo/src/gateway/config/dev.py'), 'DATABASES = {"default": {"HOST": env.str("MYSQL_HOST", "localhost")}}\n');
+  const commands: Array<{ command: string; env?: Record<string, string> }> = [];
+
+  const item = await executeNativeProjectMatrixItem({
+    item: staticItem(),
+    context: {
+      diffText: 'diff --git a/src/gateway/tests/test_services.py b/src/gateway/tests/test_services.py',
+      changedPaths: ['src/gateway/tests/test_services.py'],
+      rawInput: {
+        prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',
+        contractPath: 'ai-test.yaml',
+        mode: 'execute',
+        outDir: 'reports',
+      },
+      source: {
+        type: 'gitlab-mr',
+        cloneUrl: 'https://git.woa.com/bkdevtool/bk-aidev.git',
+        baseRef: '2.2.2',
+        headRef: 'dev/story',
+        baseSha: 'base-sha',
+        headSha: 'head-sha',
+      },
+    },
+    runCommand: async (command, options) => {
+      commands.push({ command, env: options.env });
+      if (command.startsWith('docker run --rm -d --name diffguard-mysql-')) {
+        return { command, exitCode: 0, stdoutTail: 'container-id\n' };
+      }
+      if (command.startsWith('docker inspect ')) {
+        return {
+          command,
+          exitCode: 0,
+          stdoutTail: '{"3306/tcp":[{"HostPort":"3307"}]}',
+        };
+      }
+      if (command.startsWith('sh -c ')) return { command, exitCode: 0, stdoutTail: 'mysqld is alive\n' };
+      return { command, exitCode: 0, stdoutTail: '', stderrTail: '' };
+    },
+    makeTempDir: async () => root,
+  });
+
+  const dockerTestRuns = commands.filter((entry) => entry.command.startsWith('docker run --rm --network '));
+  assert.equal(dockerTestRuns.length, 2);
+  assert.match(dockerTestRuns[0]?.command ?? '', /--env MYSQL_HOST/);
+  assert.match(dockerTestRuns[0]?.command ?? '', /--env MYSQL_PASSWORD/);
+  assert.doesNotMatch(dockerTestRuns[0]?.command ?? '', /MYSQL_PASSWORD=/);
+  assert.equal(dockerTestRuns[0]?.env?.MYSQL_HOST, 'host.docker.internal');
+  assert.equal(dockerTestRuns[0]?.env?.MYSQL_PORT, '3307');
+  assert.equal(dockerTestRuns[0]?.env?.MYSQL_USER, 'root');
+  assert.match(dockerTestRuns[0]?.env?.MYSQL_PASSWORD ?? '', /^diffguard/);
+  assert.equal(dockerTestRuns[0]?.env?.MYSQL_NAME, 'diffguard');
+  assert.ok(commands.some((entry) => entry.command.startsWith('docker stop diffguard-mysql-')));
+  assert.equal(item.status, 'passed');
+});
+
 test('executeNativeProjectMatrixItem reports baseline failures as human-confirmation instead of PR failures', async () => {
   const commands: string[] = [];
   let testRuns = 0;
@@ -162,6 +352,23 @@ test('resolveNativeTestWorkdir uses nearest Go module for changed files', async 
   });
 
   assert.equal(workdir, join(repoDir, 'pkg/bkmonitorbeat'));
+});
+
+test('resolveNativeTestWorkdir uses nearest Python project root for changed tests', async () => {
+  const repoDir = await mkdtemp(join(tmpdir(), 'diffguard-python-module-'));
+  await mkdir(join(repoDir, 'src/gateway/tests'), { recursive: true });
+  await writeFile(join(repoDir, 'src/gateway/pyproject.toml'), '[project]\nname = "gateway"\n');
+
+  const workdir = await resolveNativeTestWorkdir(repoDir, {
+    diffText: '',
+    changedPaths: [
+      'src/gateway/aidev_gateway/services.py',
+      'src/gateway/tests/test_services.py',
+    ],
+    rawInput: { contractPath: 'ai-test.yaml', mode: 'execute', outDir: 'reports' },
+  });
+
+  assert.equal(workdir, join(repoDir, 'src/gateway'));
 });
 
 function staticItem(): TestMatrixItem {

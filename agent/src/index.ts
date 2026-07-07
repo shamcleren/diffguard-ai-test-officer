@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
 import { runWorkflow } from './orchestrator/workflow.js';
+import { loadDotEnvLocalIntoEnv } from './runtime/env.js';
 
 const program = new Command();
 
@@ -19,6 +20,8 @@ program
   .option('--llm <mode>', 'auto | off | required', 'auto')
   .option('--out <path>', '报告输出目录', 'reports')
   .action(async (options) => {
+    await loadDotEnvLocalIntoEnv();
+
     if (!options.diff && !options.prUrl) {
       throw new Error('请提供 --diff <path> 或 --pr-url <url>');
     }
