@@ -7,7 +7,7 @@ import { buildIsolatedTestCommand, executeNativeProjectMatrixItem, resolveNative
 import type { TestMatrixItem } from '../types.js';
 import type { CollectedContext } from '../collectors/contextCollector.js';
 
-test('selectNativeTestCommand chooses full Go test command for Go PRs', () => {
+test('selectNativeTestCommand chooses focused Go test command for changed Go packages', () => {
   const command = selectNativeTestCommand({
     diffText: '',
     changedPaths: [
@@ -16,13 +16,18 @@ test('selectNativeTestCommand chooses full Go test command for Go PRs', () => {
     ],
   });
 
-  assert.equal(command, 'go test ./...');
+  assert.equal(command, 'go test ./tasks/dmesg ./tasks');
 });
 
-test('selectNativeTestCommand prefers validation commands extracted from PR body', () => {
+test('selectNativeTestCommand derives Go package tests from diff instead of PR body commands', () => {
   const command = selectNativeTestCommand({
     diffText: '',
-    changedPaths: ['pkg/bkmonitorbeat/tasks/dmesg/event.go'],
+    changedPaths: [
+      'pkg/bkmonitorbeat/tasks/dmesg/event.go',
+      'pkg/bkmonitorbeat/tasks/host_dimension_test.go',
+      'pkg/bkmonitorbeat/tasks/selfstats/gather.go',
+      'pkg/bkmonitorbeat/tasks/timesync/gather.go',
+    ],
     source: {
       type: 'github-pr',
       url: 'https://github.com/TencentBlueKing/bkmonitor-datalink/pull/1389',
@@ -35,11 +40,7 @@ test('selectNativeTestCommand prefers validation commands extracted from PR body
     },
   });
 
-  assert.equal(command, [
-    '(git diff --check)',
-    '(cd pkg/bkmonitorbeat && go test ./tasks ./tasks/selfstats ./tasks/dmesg)',
-    '(cd pkg/bkmonitorbeat && GOOS=linux go test -c ./tasks/timesync)',
-  ].join(' && '));
+  assert.equal(command, 'go test ./tasks/dmesg ./tasks ./tasks/selfstats ./tasks/timesync');
 });
 
 test('executeNativeProjectMatrixItem checks out a GitHub PR and records native test failure', async () => {
@@ -49,7 +50,7 @@ test('executeNativeProjectMatrixItem checks out a GitHub PR and records native t
     context: prContext(),
     runCommand: async (command, options) => {
       commands.push({ command, cwd: options.cwd });
-      return command.includes('go test ./...')
+      return command.includes('go test ./tasks/dmesg')
         ? { command, exitCode: 1, stdoutTail: 'FAIL ./pkg/bkmonitorbeat/tasks', stderrTail: '' }
         : { command, exitCode: 0, stdoutTail: '', stderrTail: '' };
     },
@@ -60,11 +61,11 @@ test('executeNativeProjectMatrixItem checks out a GitHub PR and records native t
     'git clone --depth 1 https://github.com/TencentBlueKing/bkmonitor-datalink.git repo',
     'git fetch origin pull/1389/head:diffguard-pr-1389',
     'git checkout diffguard-pr-1389',
-    "docker run --rm --network bridge --env HOME=/tmp --env PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --env GOCACHE=/tmp/go-cache --env GOMODCACHE=/tmp/go-mod --env GOPROXY=https://proxy.golang.org,direct --volume /tmp/diffguard-pr-test/repo:/work --workdir /work golang:1.23 bash -c '/usr/local/go/bin/go test ./...'",
+    "docker run --rm --network bridge --env HOME=/tmp --env PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --env GOCACHE=/tmp/go-cache --env GOMODCACHE=/tmp/go-mod --env GOPROXY=https://proxy.golang.org,direct --volume /tmp/diffguard-pr-test/repo:/work --workdir /work golang:1.23 bash -c '/usr/local/go/bin/go test ./tasks/dmesg'",
   ]);
   assert.equal(item.status, 'failed');
   assert.equal(item.failureCategory, 'test');
-  assert.match(item.runtimeEvidence?.process?.command ?? '', /docker run .*\/usr\/local\/go\/bin\/go test \.\/\.\.\./);
+  assert.match(item.runtimeEvidence?.process?.command ?? '', /docker run .*\/usr\/local\/go\/bin\/go test \.\/tasks\/dmesg/);
   assert.match(item.failureReason ?? '', /项目原生测试失败/);
 });
 
@@ -93,12 +94,12 @@ test('executeNativeProjectMatrixItem reports baseline failures as human-confirma
         title: 'real pr',
         baseSha: 'base-sha',
         headSha: 'head-sha',
-        validationCommands: ['cd pkg/bkmonitorbeat && go test ./tasks'],
+        validationCommands: ['cd pkg/bkmonitorbeat && GOOS=windows go test -c ./tasks/timesync'],
       },
     },
     runCommand: async (command) => {
       commands.push(command);
-      if (command.includes('go test ./tasks')) {
+      if (command.includes('go test ./tasks/dmesg')) {
         testRuns += 1;
         return { command, exitCode: 1, stdoutTail: testRuns === 1 ? 'base FAIL' : 'head FAIL', stderrTail: '' };
       }
@@ -130,7 +131,7 @@ test('executeNativeProjectMatrixItem retries transient git fetch failures', asyn
         title: 'real pr',
         baseSha: 'base-sha',
         headSha: 'head-sha',
-        validationCommands: ['cd pkg/bkmonitorbeat && go test ./tasks'],
+        validationCommands: ['cd pkg/bkmonitorbeat && GOOS=windows go test -c ./tasks/timesync'],
       },
     },
     runCommand: async (command) => {

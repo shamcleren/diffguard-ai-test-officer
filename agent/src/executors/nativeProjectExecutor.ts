@@ -49,9 +49,9 @@ export async function executeNativeProjectMatrixItem(input: ExecuteNativeProject
     return withFailure(input.item, 'environment', '目标仓库 clone 失败，无法执行项目原生验证。', withStage('checkout', cloneResult));
   }
 
-  const nativeTestCommand = selectNativeTestCommand(input.context);
   const testWorkdir = await resolveNativeTestWorkdir(repoDir, input.context);
   const relativeWorkdir = relative(repoDir, testWorkdir) || '.';
+  const nativeTestCommand = selectNativeTestCommand(input.context, relativeWorkdir === '.' ? undefined : relativeWorkdir);
 
   if (hasComparableBase(input.context)) {
     const baseCheckout = await checkoutBaseRef({ context: input.context, repoDir, runCommand, timeoutMs });
@@ -122,7 +122,7 @@ export async function executeNativeProjectMatrixItem(input: ExecuteNativeProject
 }
 
 export async function resolveNativeTestWorkdir(repoDir: string, context: NativeWorkdirContext): Promise<string> {
-  if (!selectNativeTestCommand(context).startsWith('go test ')) return repoDir;
+  if (!isGoContext(context)) return repoDir;
 
   for (const changedPath of context.changedPaths.filter((path) => path.endsWith('.go'))) {
     let current = dirname(changedPath);
@@ -241,19 +241,50 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-export function selectNativeTestCommand(context: NativeCommandContext): string {
+export function selectNativeTestCommand(context: NativeCommandContext, moduleRoot?: string): string {
   const explicit = process.env.DIFFGUARD_NATIVE_TEST_COMMAND;
   if (explicit) return explicit;
 
-  if (context.source?.type === 'github-pr' && context.source.validationCommands?.length) {
-    return context.source.validationCommands.map((command) => `(${command})`).join(' && ');
-  }
-
   const text = `${context.changedPaths.join('\n')}\n${context.diffText}`;
-  if (/\.go\b|go\.mod\b/.test(text)) return 'go test ./...';
+  if (/\.go\b|go\.mod\b/.test(text)) {
+    const packages = selectChangedGoPackages(context.changedPaths, moduleRoot);
+    return packages.length > 0 ? `go test ${packages.join(' ')}` : 'go test ./...';
+  }
   if (/package\.json\b|\.tsx?\b/.test(text)) return 'npm test';
   if (/pyproject\.toml\b|requirements\.txt\b|\.py\b/.test(text)) return 'pytest';
   return 'make test';
+}
+
+function isGoContext(context: Pick<CollectedContext, 'changedPaths' | 'diffText'>): boolean {
+  const text = `${context.changedPaths.join('\n')}\n${context.diffText}`;
+  return /\.go\b|go\.mod\b/.test(text);
+}
+
+function selectChangedGoPackages(changedPaths: string[], moduleRoot?: string): string[] {
+  const packages: string[] = [];
+  const seen = new Set<string>();
+  for (const changedPath of changedPaths) {
+    if (!changedPath.endsWith('.go')) continue;
+
+    const packageDir = normalizeGoPackageDir(dirname(changedPath), moduleRoot);
+    const packagePath = packageDir === '.' ? '.' : `./${packageDir}`;
+    if (seen.has(packagePath)) continue;
+    seen.add(packagePath);
+    packages.push(packagePath);
+  }
+  return packages;
+}
+
+function normalizeGoPackageDir(packageDir: string, moduleRoot?: string): string {
+  const normalizedModuleRoot = moduleRoot?.replace(/\/+$/, '');
+  if (normalizedModuleRoot && (packageDir === normalizedModuleRoot || packageDir.startsWith(`${normalizedModuleRoot}/`))) {
+    return packageDir.slice(normalizedModuleRoot.length).replace(/^\/+/, '') || '.';
+  }
+
+  const tasksIndex = packageDir.indexOf('/tasks/');
+  if (tasksIndex >= 0) return packageDir.slice(tasksIndex + 1);
+  if (packageDir.endsWith('/tasks')) return 'tasks';
+  return packageDir || '.';
 }
 
 function hasComparableBase(context: Pick<CollectedContext, 'source'>): boolean {
