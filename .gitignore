@@ -16,4 +16,5 @@ reports/*.trace
 .env
 .env.local
 .DS_Store
+.idea/
 .serena/
