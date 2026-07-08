@@ -38,6 +38,7 @@ program
 
     console.log(`\nDiffGuard finished: ${result.decision}`);
     console.log(`Report: ${result.reportPath}`);
+    console.log(`HTML Report: ${result.htmlReportPath}`);
     console.log(`Evidence: ${result.evidencePath}`);
   });
 

@@ -11,7 +11,7 @@ import { planTestMatrix } from '../planners/testMatrixPlanner.js';
 import { provisionEnvironment } from '../executors/environmentProvisioner.js';
 import { executeMatrix } from '../executors/matrixExecutor.js';
 import { bundleEvidence } from '../reporters/evidenceBundler.js';
-import { generateReport } from '../reporters/reportGenerator.js';
+import { generateHtmlReport, generateReport } from '../reporters/reportGenerator.js';
 import { loadLlmConfig } from '../llm/config.js';
 import { createJsonLlmClient } from '../llm/factory.js';
 
@@ -37,6 +37,7 @@ export async function runWorkflow(input: WorkflowInput): Promise<WorkflowResult>
   const evidencePath = join(input.outDir, 'evidence-bundle.json');
   const failurePath = join(input.outDir, 'failure-analysis.json');
   const reportPath = join(input.outDir, 'report.md');
+  const htmlReportPath = join(input.outDir, 'report.html');
 
   await writeFile(detectionPath, JSON.stringify(projectDetection, null, 2));
   await writeFile(matrixPath, JSON.stringify(executedMatrix, null, 2));
@@ -44,10 +45,13 @@ export async function runWorkflow(input: WorkflowInput): Promise<WorkflowResult>
   await writeFile(failurePath, JSON.stringify(failureAnalysis, null, 2));
 
   const decision = decide(executedMatrix);
-  const report = generateReport({ decision, context, contract, changeAnalysis, matrix: executedMatrix, evidence: bundle });
+  const reportInput = { decision, context, contract, changeAnalysis, matrix: executedMatrix, evidence: bundle };
+  const report = generateReport(reportInput);
+  const htmlReport = generateHtmlReport(reportInput);
   await writeFile(reportPath, report);
+  await writeFile(htmlReportPath, htmlReport);
 
-  return { decision, reportPath, evidencePath };
+  return { decision, reportPath, htmlReportPath, evidencePath };
 }
 
 export function decide(matrix: Array<{ risk: string; status: string; failureCategory?: string }>): Decision {

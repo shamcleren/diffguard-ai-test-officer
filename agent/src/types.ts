@@ -150,5 +150,6 @@ export interface EvidenceBundle {
 export interface WorkflowResult {
   decision: Decision;
   reportPath: string;
+  htmlReportPath: string;
   evidencePath: string;
 }
