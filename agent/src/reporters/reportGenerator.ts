@@ -6,8 +6,10 @@ import type {
   FailureAnalysisItem,
   RuntimeProcessEvidence,
   TestMatrixItem,
+  VerificationGap,
 } from '../types.js';
 import type { CollectedContext } from '../collectors/contextCollector.js';
+import type { ProjectDetection } from '../detectors/projectDetector.js';
 
 export interface ReportInput {
   decision: Decision;
@@ -16,6 +18,9 @@ export interface ReportInput {
   changeAnalysis: ChangeAnalysis;
   matrix: TestMatrixItem[];
   evidence: EvidenceBundle;
+  projectDetection?: ProjectDetection;
+  verificationGaps?: VerificationGap[];
+  decisionReasons?: string[];
 }
 
 export function generateReport(input: ReportInput): string {
@@ -32,6 +37,14 @@ export function generateReport(input: ReportInput): string {
 **${input.decision}**
 
 本次运行共生成 ${input.matrix.length} 个测试矩阵项：通过 ${passed}，失败 ${failed}，跳过 ${skipped}，未运行 ${notRun}。
+
+### 决策依据
+
+${renderDecisionReasons(input.decisionReasons)}
+
+### 验证缺口
+
+${renderVerificationGaps(input.verificationGaps)}
 
 ## 变更摘要
 
@@ -80,6 +93,11 @@ ${renderFailureAnalysis(input.evidence.failureAnalysis ?? [])}
 - test matrix: \`${outDir}/test-matrix.json\`
 - evidence bundle: \`${outDir}/evidence-bundle.json\`
 - failure analysis: \`${outDir}/failure-analysis.json\`
+- quality gate: \`${outDir}/quality-gate.json\`
+
+### 项目识别
+
+${renderProjectDetection(input.projectDetection)}
 
 ### 关键证据索引
 
@@ -311,6 +329,18 @@ export function generateHtmlReport(input: ReportInput): string {
     .badge-low, .badge-passed { background: var(--success); }
     .badge-unknown { background: var(--unknown); }
 
+    .callout {
+      border: 1px solid var(--border);
+      border-left-width: 4px;
+      border-radius: 8px;
+      padding: 12px;
+      margin: 10px 0 0;
+      background: #fbfcfe;
+    }
+
+    .callout-blocking { border-left-color: var(--danger); }
+    .callout-warning { border-left-color: var(--warning); }
+
     .artifact-list {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -360,12 +390,19 @@ export function generateHtmlReport(input: ReportInput): string {
       <h2>决策结论</h2>
       <p><span class="decision">${escapeHtml(input.decision)}</span></p>
       <p>本次运行共生成 ${input.matrix.length} 个测试矩阵项：通过 ${stats.passed}，失败 ${stats.failed}，跳过 ${stats.skipped}，未运行 ${stats.notRun}。</p>
+      <h3>决策依据</h3>
+      ${renderHtmlDecisionReasons(input.decisionReasons)}
       <div class="summary-grid">
         ${renderHtmlStat('通过', stats.passed)}
         ${renderHtmlStat('失败', stats.failed)}
         ${renderHtmlStat('跳过', stats.skipped)}
         ${renderHtmlStat('未运行', stats.notRun)}
       </div>
+    </section>
+
+    <section>
+      <h2>验证缺口</h2>
+      ${renderHtmlVerificationGaps(input.verificationGaps)}
     </section>
 
     <section>
@@ -408,7 +445,10 @@ export function generateHtmlReport(input: ReportInput): string {
         ${renderArtifactLink('test matrix', `${outDir}/test-matrix.json`)}
         ${renderArtifactLink('evidence bundle', `${outDir}/evidence-bundle.json`)}
         ${renderArtifactLink('failure analysis', `${outDir}/failure-analysis.json`)}
+        ${renderArtifactLink('quality gate', `${outDir}/quality-gate.json`)}
       </ul>
+      <h3>项目识别</h3>
+      ${renderHtmlProjectDetection(input.projectDetection)}
       <h3>关键证据索引</h3>
       ${renderHtmlEvidenceIndex(input.evidence)}
     </section>
@@ -463,6 +503,32 @@ function renderFailures(matrix: TestMatrixItem[]): string {
 - 失败原因：${item.failureReason ?? '未知'}
 - 修复建议：${item.fixSuggestion ?? '见失败归因章节'}
 `).join('\n');
+}
+
+function renderDecisionReasons(reasons: string[] | undefined): string {
+  if (!reasons?.length) return '- 未记录额外决策依据';
+  return reasons.map((reason) => `- ${reason}`).join('\n');
+}
+
+function renderVerificationGaps(gaps: VerificationGap[] | undefined): string {
+  if (!gaps?.length) return '无阻断级验证缺口。';
+
+  return gaps.map((gap) => `- [${gap.severity}] ${gap.title}: ${gap.detail}`).join('\n');
+}
+
+function renderProjectDetection(detection: ProjectDetection | undefined): string {
+  if (!detection) return '未记录项目识别结果。';
+
+  const components = detection.components.length
+    ? detection.components.map((component) => `  - ${component.id}: ${component.runtime}/${component.role}, root=${component.root}, confidence=${component.confidence}`).join('\n')
+    : '  - 未识别组件';
+
+  return [
+    `- primaryRuntime: ${detection.primaryRuntime}`,
+    `- confidence: ${detection.confidence}`,
+    '- components:',
+    components,
+  ].join('\n');
 }
 
 function renderFailureAnalysis(items: FailureAnalysisItem[]): string {
@@ -549,6 +615,44 @@ function renderHtmlStat(label: string, value: number): string {
   return `<div class="stat"><strong>${value}</strong><span>${escapeHtml(label)}</span></div>`;
 }
 
+function renderHtmlDecisionReasons(reasons: string[] | undefined): string {
+  return renderHtmlList(reasons ?? [], '未记录额外决策依据');
+}
+
+function renderHtmlVerificationGaps(gaps: VerificationGap[] | undefined): string {
+  if (!gaps?.length) return '<p>无阻断级验证缺口。</p>';
+
+  return gaps.map((gap) => `<article class="callout callout-${escapeHtml(gap.severity)}">
+  <h3>${escapeHtml(gap.title)} <span class="badge badge-${gap.severity === 'blocking' ? 'failed' : 'skipped'}">${escapeHtml(gap.severity)}</span></h3>
+  <p>${escapeHtml(gap.detail)}</p>
+  ${gap.relatedRisk ? `<p class="muted">关联风险：${escapeHtml(gap.relatedRisk)}</p>` : ''}
+</article>`).join('');
+}
+
+function renderHtmlProjectDetection(detection: ProjectDetection | undefined): string {
+  if (!detection) return '<p class="muted">未记录项目识别结果。</p>';
+
+  const components = detection.components.length
+    ? `<table>
+  <thead><tr><th>组件</th><th>角色</th><th>运行时</th><th>根目录</th><th>置信度</th><th>证据</th></tr></thead>
+  <tbody>
+    ${detection.components.map((component) => `<tr>
+      <td>${escapeHtml(component.id)}</td>
+      <td>${escapeHtml(component.role)}</td>
+      <td>${escapeHtml(component.runtime)}</td>
+      <td>${escapeHtml(component.root)}</td>
+      <td>${escapeHtml(component.confidence)}</td>
+      <td>${escapeHtml(component.evidence.join(', '))}</td>
+    </tr>`).join('')}
+  </tbody>
+</table>`
+    : '<p class="muted">未识别组件。</p>';
+
+  return `<p>primaryRuntime: <strong>${escapeHtml(detection.primaryRuntime)}</strong>，confidence: <strong>${escapeHtml(detection.confidence)}</strong></p>
+${components}
+${renderHtmlList(detection.notes, '无额外说明')}`;
+}
+
 function renderHtmlList(items: string[], emptyText: string): string {
   if (items.length === 0) return `<p class="muted">${escapeHtml(emptyText)}</p>`;
   return `<ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>`;
@@ -633,6 +737,7 @@ function renderHtmlFailureAnalysis(items: FailureAnalysisItem[]): string {
 function renderHtmlEvidenceIndex(bundle: EvidenceBundle): string {
   if (bundle.evidence.length === 0) return '<p class="muted">暂无证据。</p>';
 
+  const seenProcesses = new Map<string, string>();
   return bundle.evidence.map((item) => {
     const parts: string[] = [];
     if (item.artifacts.apiCalls?.length) parts.push(`API calls=${item.artifacts.apiCalls.length}`);
@@ -647,13 +752,28 @@ function renderHtmlEvidenceIndex(bundle: EvidenceBundle): string {
       ...(item.artifacts.process ? [item.artifacts.process] : []),
       ...(item.artifacts.processes ?? []),
     ];
+    const processSignature = signatureForProcesses(processes);
+    const reusedFrom = processSignature ? seenProcesses.get(processSignature) : undefined;
+    if (processSignature && !reusedFrom) seenProcesses.set(processSignature, item.caseId);
+    if (reusedFrom) parts.push(`reusesProcessEvidence=${reusedFrom}`);
 
     return `<article class="evidence-item">
   <h3>${escapeHtml(item.caseId)} ${renderStatusBadge(item.status)}</h3>
   ${renderHtmlList(parts, 'no artifact')}
-  ${renderHtmlProcessEvidence(processes)}
+  ${reusedFrom ? `<p class="muted">复用 ${escapeHtml(reusedFrom)} 的原生执行证据。</p>` : renderHtmlProcessEvidence(processes)}
 </article>`;
   }).join('');
+}
+
+function signatureForProcesses(processes: RuntimeProcessEvidence[]): string | undefined {
+  if (processes.length === 0) return undefined;
+  return JSON.stringify(processes.map((process) => ({
+    command: process.command,
+    exitCode: process.exitCode,
+    stage: process.stage,
+    stdoutTail: process.stdoutTail,
+    stderrTail: process.stderrTail,
+  })));
 }
 
 function renderHtmlProcessEvidence(processes: RuntimeProcessEvidence[]): string {
@@ -662,8 +782,10 @@ function renderHtmlProcessEvidence(processes: RuntimeProcessEvidence[]): string 
 }
 
 function renderHtmlProcess(process: RuntimeProcessEvidence): string {
-  const stdout = process.stdoutTail ? `<h3>stdout tail</h3><pre>${escapeHtml(process.stdoutTail)}</pre>` : '';
-  const stderr = process.stderrTail ? `<h3>stderr tail</h3><pre>${escapeHtml(process.stderrTail)}</pre>` : '';
+  const stdoutSummary = summarizeProcessOutput(process.stdoutTail);
+  const stderrSummary = summarizeProcessOutput(process.stderrTail);
+  const stdout = process.stdoutTail ? `<details><summary>stdout tail${stdoutSummary ? `: ${escapeHtml(stdoutSummary)}` : ''}</summary><pre>${escapeHtml(process.stdoutTail)}</pre></details>` : '';
+  const stderr = process.stderrTail ? `<details><summary>stderr tail${stderrSummary ? `: ${escapeHtml(stderrSummary)}` : ''}</summary><pre>${escapeHtml(process.stderrTail)}</pre></details>` : '';
 
   return `<div class="process">
   <p><strong>${escapeHtml(process.stage ?? 'process')}</strong> exit=${escapeHtml(process.exitCode)}</p>
@@ -671,6 +793,19 @@ function renderHtmlProcess(process: RuntimeProcessEvidence): string {
   ${stdout}
   ${stderr}
 </div>`;
+}
+
+function summarizeProcessOutput(output: string | undefined): string {
+  if (!output) return '';
+  const passMatch = output.match(/=+\s*(\d+)\s+passed(?:,\s*(\d+)\s+warnings?)?/i);
+  if (passMatch) {
+    return `${passMatch[1]} passed${passMatch[2] ? `, ${passMatch[2]} warnings` : ''}`;
+  }
+
+  const installedMatch = output.match(/Installed\s+(\d+)\s+packages/i);
+  if (installedMatch) return `installed ${installedMatch[1]} packages`;
+
+  return output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1)?.slice(0, 100) ?? '';
 }
 
 function renderHtmlMultiline(text: string): string {

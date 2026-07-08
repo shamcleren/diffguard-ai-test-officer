@@ -3,6 +3,7 @@ export type TestLayer = 'api' | 'browser' | 'database' | 'mock' | 'observability
 export type TestStatus = 'passed' | 'failed' | 'skipped' | 'not_run';
 export type Decision = '建议合并' | '不建议合并' | '需要人工确认';
 export type FailureCategory = 'business' | 'environment' | 'test' | 'mock' | 'observability' | 'baseline' | 'unknown';
+export type VerificationGapSeverity = 'blocking' | 'warning';
 
 export interface WorkflowInput {
   diffPath?: string;
@@ -145,6 +146,20 @@ export interface EvidenceBundle {
   matrix: TestMatrixItem[];
   evidence: EvidenceItem[];
   failureAnalysis?: FailureAnalysisItem[];
+}
+
+export interface VerificationGap {
+  id: string;
+  severity: VerificationGapSeverity;
+  title: string;
+  detail: string;
+  relatedRisk?: string;
+}
+
+export interface QualityGateResult {
+  decision: Decision;
+  gaps: VerificationGap[];
+  reasons: string[];
 }
 
 export interface WorkflowResult {

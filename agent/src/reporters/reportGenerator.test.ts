@@ -22,6 +22,73 @@ test('generateHtmlReport renders a self-contained escaped html report', () => {
   assert.doesNotMatch(html, /<script>alert\("x"\)<\/script>/);
 });
 
+test('generateHtmlReport surfaces verification gaps and project detection confidence', () => {
+  const html = reportGenerator.generateHtmlReport({
+    ...buildReportInput(),
+    decision: '需要人工确认',
+    projectDetection: {
+      primaryRuntime: 'unknown',
+      confidence: 0.2,
+      components: [],
+      notes: ['未识别目标项目运行时'],
+    },
+    verificationGaps: [
+      {
+        id: 'gap-risk-auth',
+        severity: 'blocking',
+        title: '专项验证覆盖不足',
+        detail: '高风险 authorization header 变更没有对应的专项测试证据。',
+      },
+    ],
+    decisionReasons: ['存在阻断级验证缺口，不能给出建议合并。'],
+  } as Parameters<typeof reportGenerator.generateHtmlReport>[0]);
+
+  assert.match(html, /验证缺口/);
+  assert.match(html, /专项验证覆盖不足/);
+  assert.match(html, /项目识别/);
+  assert.match(html, /unknown/);
+  assert.match(html, /0\.2/);
+  assert.match(html, /存在阻断级验证缺口/);
+});
+
+test('generateHtmlReport collapses duplicated process evidence', () => {
+  const input = buildReportInput();
+  const firstMatrixItem = input.matrix[0]!;
+  const firstEvidenceItem = input.evidence.evidence[0]!;
+  input.matrix.push({ ...firstMatrixItem, id: 'M-002', claim: '复用相同原生测试证据' });
+  input.evidence.evidence.push({
+    caseId: 'M-002',
+    status: 'passed',
+    artifacts: {
+      processes: firstEvidenceItem.artifacts.processes,
+    },
+    notes: ['M-002 completed with status=passed'],
+  });
+
+  const html = reportGenerator.generateHtmlReport(input);
+
+  assert.equal((html.match(/stdout tail/g) ?? []).length, 1);
+  assert.match(html, /复用 M-001 的原生执行证据/);
+});
+
+test('generateReport includes quality gate artifact and verification gaps', () => {
+  const markdown = reportGenerator.generateReport({
+    ...buildReportInput(),
+    decision: '需要人工确认',
+    verificationGaps: [{
+      id: 'gap-contract-mismatch',
+      severity: 'blocking',
+      title: '部署契约可能不匹配目标项目',
+      detail: '当前契约指向 demo-shop。',
+    }],
+    decisionReasons: ['存在阻断级验证缺口，不能给出建议合并。'],
+  } as Parameters<typeof reportGenerator.generateReport>[0]);
+
+  assert.match(markdown, /quality-gate\.json/);
+  assert.match(markdown, /部署契约可能不匹配目标项目/);
+  assert.match(markdown, /存在阻断级验证缺口/);
+});
+
 function buildReportInput(): ReportInput {
   return {
     decision: '需要人工确认',

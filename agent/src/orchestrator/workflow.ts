@@ -14,6 +14,7 @@ import { bundleEvidence } from '../reporters/evidenceBundler.js';
 import { generateHtmlReport, generateReport } from '../reporters/reportGenerator.js';
 import { loadLlmConfig } from '../llm/config.js';
 import { createJsonLlmClient } from '../llm/factory.js';
+import { evaluateQualityGate } from './qualityGate.js';
 
 export async function runWorkflow(input: WorkflowInput): Promise<WorkflowResult> {
   const testRunId = `run-${new Date().toISOString().replace(/[:.]/g, '-')}`;
@@ -36,6 +37,7 @@ export async function runWorkflow(input: WorkflowInput): Promise<WorkflowResult>
   const matrixPath = join(input.outDir, 'test-matrix.json');
   const evidencePath = join(input.outDir, 'evidence-bundle.json');
   const failurePath = join(input.outDir, 'failure-analysis.json');
+  const qualityGatePath = join(input.outDir, 'quality-gate.json');
   const reportPath = join(input.outDir, 'report.md');
   const htmlReportPath = join(input.outDir, 'report.html');
 
@@ -44,8 +46,21 @@ export async function runWorkflow(input: WorkflowInput): Promise<WorkflowResult>
   await writeFile(evidencePath, JSON.stringify(bundle, null, 2));
   await writeFile(failurePath, JSON.stringify(failureAnalysis, null, 2));
 
-  const decision = decide(executedMatrix);
-  const reportInput = { decision, context, contract, changeAnalysis, matrix: executedMatrix, evidence: bundle };
+  const qualityGate = evaluateQualityGate({ matrix: executedMatrix, changeAnalysis, projectDetection, context, contract });
+  await writeFile(qualityGatePath, JSON.stringify(qualityGate, null, 2));
+
+  const decision = qualityGate.decision;
+  const reportInput = {
+    decision,
+    context,
+    contract,
+    changeAnalysis,
+    matrix: executedMatrix,
+    evidence: bundle,
+    projectDetection,
+    verificationGaps: qualityGate.gaps,
+    decisionReasons: qualityGate.reasons,
+  };
   const report = generateReport(reportInput);
   const htmlReport = generateHtmlReport(reportInput);
   await writeFile(reportPath, report);
@@ -55,21 +70,18 @@ export async function runWorkflow(input: WorkflowInput): Promise<WorkflowResult>
 }
 
 export function decide(matrix: Array<{ risk: string; status: string; failureCategory?: string }>): Decision {
-  const highRiskFailures = matrix.filter((item) => item.risk === 'high' && item.status === 'failed');
-  const prAttributableFailures = highRiskFailures.some((item) => isPrAttributableFailure(item.failureCategory));
-  if (prAttributableFailures) return '不建议合并';
-
-  if (highRiskFailures.length > 0) return '需要人工确认';
-
-  const notRunHighRisk = matrix.some((item) => item.risk === 'high' && item.status === 'not_run');
-  if (notRunHighRisk) return '需要人工确认';
-
-  const skippedHighRisk = matrix.some((item) => item.risk === 'high' && item.status === 'skipped');
-  if (skippedHighRisk) return '需要人工确认';
-
-  return '建议合并';
+  return evaluateQualityGate({
+    matrix: matrix as TestMatrixDecisionItem[],
+    changeAnalysis: {
+      summary: '',
+      riskLevel: matrix.some((item) => item.risk === 'high') ? 'high' : 'medium',
+      changedFiles: [],
+      impactedApis: [],
+      impactedPages: [],
+      impactedJourneys: [],
+      riskReasons: [],
+    },
+  }).decision;
 }
 
-function isPrAttributableFailure(category: string | undefined): boolean {
-  return category === 'business' || category === 'test' || category === 'mock' || category === 'observability';
-}
+type TestMatrixDecisionItem = Parameters<typeof evaluateQualityGate>[0]['matrix'][number];

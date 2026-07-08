@@ -14,3 +14,27 @@ test('analyzeChange keeps generic PR summaries free of demo coupon wording', asy
   assert.doesNotMatch(analysis.summary, /优惠券|结算页/);
   assert.match(analysis.summary, /pkg\/query\/service\.go/);
 });
+
+test('analyzeChange identifies gateway LLM APIs from auth and BKSecAI diffs', async () => {
+  const analysis = await analyzeChange({
+    diffText: [
+      'diff --git a/src/gateway/aidev_gateway/server.py b/src/gateway/aidev_gateway/server.py',
+      '+ async def chat_completion(request):',
+      '+ authorization = request.headers.get("authorization")',
+      '+ bkaisec_upstream_enabled = True',
+      'diff --git a/src/gateway/aidev_gateway/utils.py b/src/gateway/aidev_gateway/utils.py',
+      '+ def get_requests_error_message(response):',
+    ].join('\n'),
+    changedPaths: [
+      'src/gateway/aidev_gateway/server.py',
+      'src/gateway/aidev_gateway/services.py',
+      'src/gateway/aidev_gateway/utils.py',
+    ],
+    rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'execute', outDir: 'reports' },
+  });
+
+  assert.equal(analysis.riskLevel, 'high');
+  assert.ok(analysis.impactedApis.includes('/openai/v1/chat/completions'));
+  assert.ok(analysis.riskReasons.some((reason) => reason.includes('BKSecAI')));
+  assert.ok(analysis.riskReasons.some((reason) => reason.includes('错误消息')));
+});

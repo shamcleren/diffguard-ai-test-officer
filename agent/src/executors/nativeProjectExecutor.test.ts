@@ -3,7 +3,13 @@ import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { buildIsolatedTestCommand, executeNativeProjectMatrixItem, resolveNativeTestWorkdir, selectNativeTestCommand } from './nativeProjectExecutor.js';
+import {
+  buildIsolatedTestCommand,
+  executeNativeProjectMatrixItem,
+  executeNativeProjectMatrixItems,
+  resolveNativeTestWorkdir,
+  selectNativeTestCommand,
+} from './nativeProjectExecutor.js';
 import type { TestMatrixItem } from '../types.js';
 import type { CollectedContext } from '../collectors/contextCollector.js';
 
@@ -338,6 +344,39 @@ test('executeNativeProjectMatrixItem retries transient git fetch failures', asyn
 
   assert.equal(headFetchAttempts, 2);
   assert.equal(item.status, 'passed');
+});
+
+test('executeNativeProjectMatrixItems reuses native execution for equivalent static items', async () => {
+  const commands: string[] = [];
+  const items = await executeNativeProjectMatrixItems({
+    items: [
+      staticItem(),
+      { ...staticItem(), id: 'RISK-AUTH-001', claim: 'authorization header 专项验证。' },
+      { ...staticItem(), id: 'RISK-BKAISEC-001', claim: 'BKSecAI 内容检查专项验证。' },
+    ],
+    context: {
+      ...prContext(),
+      source: {
+        type: 'github-pr',
+        url: 'https://github.com/TencentBlueKing/bkmonitor-datalink/pull/1389',
+        title: 'real pr',
+        baseSha: 'base-sha',
+        headSha: 'head-sha',
+      },
+    },
+    runCommand: async (command) => {
+      commands.push(command);
+      return { command, exitCode: 0, stdoutTail: '1 passed', stderrTail: '' };
+    },
+    makeTempDir: async () => '/tmp/diffguard-pr-batch-test',
+  });
+
+  assert.equal(commands.filter((command) => command.startsWith('git clone ')).length, 1);
+  assert.equal(commands.filter((command) => command.includes('go test ./tasks/dmesg')).length, 2);
+  assert.deepEqual(items.map((item) => item.id), ['G-001', 'RISK-AUTH-001', 'RISK-BKAISEC-001']);
+  assert.deepEqual(items.map((item) => item.status), ['passed', 'passed', 'passed']);
+  assert.equal(items[1]?.runtimeEvidence?.processes?.length, 2);
+  assert.equal(items[2]?.runtimeEvidence?.processes?.[1]?.stage, 'head');
 });
 
 test('resolveNativeTestWorkdir uses nearest Go module for changed files', async () => {

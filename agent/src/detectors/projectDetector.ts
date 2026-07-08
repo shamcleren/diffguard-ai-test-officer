@@ -61,6 +61,16 @@ export function detectProject(context: CollectedContext): ProjectDetection {
   }
   if (diff.includes('pyproject.toml') || diff.includes('requirements.txt')) {
     components.push({ id: 'python-service', root: '.', role: 'api', runtime: 'python', confidence: 0.85, evidence: ['pyproject.toml or requirements.txt'] });
+  } else if (Array.from(paths).some((path) => path.endsWith('.py'))) {
+    const root = inferPythonRoot(Array.from(paths).filter((path) => path.endsWith('.py')));
+    components.push({
+      id: root === 'src/gateway' ? 'gateway' : 'python-service',
+      root,
+      role: 'api',
+      runtime: 'python',
+      confidence: 0.7,
+      evidence: ['changed Python files'],
+    });
   }
   if (diff.includes('pom.xml') || diff.includes('build.gradle')) {
     components.push({ id: 'java-service', root: '.', role: 'api', runtime: 'java', confidence: 0.85, evidence: ['pom.xml or build.gradle'] });
@@ -90,4 +100,10 @@ function choosePrimaryRuntime(components: ComponentDetection[]): RuntimeKind {
   }
 
   return Array.from(counts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'unknown';
+}
+
+function inferPythonRoot(paths: string[]): string {
+  if (paths.some((path) => path.startsWith('src/gateway/'))) return 'src/gateway';
+  if (paths.some((path) => path.startsWith('src/'))) return 'src';
+  return '.';
 }

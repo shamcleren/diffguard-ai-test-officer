@@ -58,6 +58,7 @@ reports/project-detection.json
 reports/test-matrix.json
 reports/evidence-bundle.json
 reports/failure-analysis.json
+reports/quality-gate.json
 reports/report.md
 reports/report.html
 ```
@@ -155,7 +156,7 @@ npm run demo:execute
 cat reports/report.md
 ```
 
-HTML 报告会同步写入 `reports/report.html`，适合直接作为自动化验证产物归档或打开审阅。
+HTML 报告会同步写入 `reports/report.html`，并展示 `quality-gate.json` 中的决策依据和验证缺口，适合直接作为自动化验证产物归档或打开审阅。
 
 可以单独运行浏览器 E2E：
 

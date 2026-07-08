@@ -20,6 +20,13 @@ export interface ExecuteNativeProjectInput {
   makeTempDir?: () => Promise<string>;
 }
 
+export interface ExecuteNativeProjectBatchInput {
+  items: TestMatrixItem[];
+  context: CollectedContext;
+  runCommand?: ExecuteNativeProjectInput['runCommand'];
+  makeTempDir?: ExecuteNativeProjectInput['makeTempDir'];
+}
+
 type NativeCommandContext = Pick<CollectedContext, 'changedPaths' | 'diffText'> & {
   source?: CollectedContext['source'];
 };
@@ -39,6 +46,32 @@ type NativeCheckoutSource = {
 interface NativeRuntime {
   env?: Record<string, string>;
   cleanupCommands: string[];
+}
+
+export async function executeNativeProjectMatrixItems(input: ExecuteNativeProjectBatchInput): Promise<TestMatrixItem[]> {
+  const groups = new Map<string, TestMatrixItem[]>();
+  for (const item of input.items) {
+    const key = nativeExecutionKey(item);
+    groups.set(key, [...(groups.get(key) ?? []), item]);
+  }
+
+  const results = new Map<string, TestMatrixItem>();
+  for (const items of groups.values()) {
+    const [first, ...rest] = items;
+    if (!first) continue;
+    const executed = await executeNativeProjectMatrixItem({
+      item: first,
+      context: input.context,
+      runCommand: input.runCommand,
+      makeTempDir: input.makeTempDir,
+    });
+    results.set(first.id, executed);
+    for (const item of rest) {
+      results.set(item.id, reuseNativeExecutionResult(item, executed));
+    }
+  }
+
+  return input.items.map((item) => results.get(item.id) ?? item);
 }
 
 export async function executeNativeProjectMatrixItem(input: ExecuteNativeProjectInput): Promise<TestMatrixItem> {
@@ -153,6 +186,25 @@ export async function executeNativeProjectMatrixItem(input: ExecuteNativeProject
     fixSuggestion: '查看 evidence-bundle.json 中的 process stdout/stderr，修复目标 PR 的原生测试失败后重跑 DiffGuard。',
     runtimeEvidence,
   });
+}
+
+function nativeExecutionKey(item: TestMatrixItem): string {
+  return JSON.stringify({
+    commands: item.commands ?? [],
+    workdir: item.workdir ?? '',
+    env: item.env ?? {},
+  });
+}
+
+function reuseNativeExecutionResult(item: TestMatrixItem, executed: TestMatrixItem): TestMatrixItem {
+  return {
+    ...item,
+    status: executed.status,
+    failureCategory: executed.failureCategory,
+    failureReason: executed.failureReason,
+    fixSuggestion: executed.fixSuggestion,
+    runtimeEvidence: executed.runtimeEvidence,
+  };
 }
 
 export async function resolveNativeTestWorkdir(repoDir: string, context: NativeWorkdirContext): Promise<string> {

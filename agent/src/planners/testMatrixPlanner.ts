@@ -35,27 +35,33 @@ export async function planTestMatrix(input: TestMatrixInput): Promise<TestMatrix
 
 export async function planTestMatrixWithLlm(input: TestMatrixInput): Promise<TestMatrixItem[]> {
   const baseline = planTestMatrixByRules(input);
-  const llmResult = await safeGenerateJson(input.llm, {
-    task: 'test-matrix-planning',
-    systemPrompt: '你是 DiffGuard 的 Test Matrix Planner。只输出当前 executor 可解释的结构化测试矩阵候选项。即使仓库没有显式 e2e 或 Playwright 脚本，也要基于 diff 规划应验证的 API/browser/mock/observability/static 场景；static 项可以提供 commands/workdir/env 交给项目原生执行器在隔离沙箱中运行。',
-    userPrompt: JSON.stringify({
-      source: input.context.source,
-      changedPaths: input.context.changedPaths,
-      requirementText: clip(input.context.requirementText, 6000),
-      diffText: clip(input.context.diffText, 12000),
-      changeAnalysis: input.changeAnalysis,
-      contract: {
-        app: input.contract.app,
-        entrypoints: input.contract.entrypoints,
-        dependencies: input.contract.dependencies,
-        observability: input.contract.observability,
-      },
-      existingMatrix: baseline.map((item) => ({ id: item.id, claim: item.claim, layers: item.layers })),
-      instruction: '补充 baseline 未覆盖的高价值测试项。不要重复已有矩阵项。',
-    }),
-    schema: LLM_TEST_MATRIX_SCHEMA,
-    maxTokens: 3000,
-  });
+  let llmResult: z.infer<typeof LLM_TEST_MATRIX_SCHEMA> | undefined;
+  try {
+    llmResult = await safeGenerateJson(input.llm, {
+      task: 'test-matrix-planning',
+      systemPrompt: '你是 DiffGuard 的 Test Matrix Planner。只输出当前 executor 可解释的结构化测试矩阵候选项。即使仓库没有显式 e2e 或 Playwright 脚本，也要基于 diff 规划应验证的 API/browser/mock/observability/static 场景；static 项可以提供 commands/workdir/env 交给项目原生执行器在隔离沙箱中运行。',
+      userPrompt: JSON.stringify({
+        source: input.context.source,
+        changedPaths: input.context.changedPaths,
+        requirementText: clip(input.context.requirementText, 6000),
+        diffText: clip(input.context.diffText, 12000),
+        changeAnalysis: input.changeAnalysis,
+        contract: {
+          app: input.contract.app,
+          entrypoints: input.contract.entrypoints,
+          dependencies: input.contract.dependencies,
+          observability: input.contract.observability,
+        },
+        existingMatrix: baseline.map((item) => ({ id: item.id, claim: item.claim, layers: item.layers })),
+        instruction: '补充 baseline 未覆盖的高价值测试项。不要重复已有矩阵项。',
+      }),
+      schema: LLM_TEST_MATRIX_SCHEMA,
+      maxTokens: 3000,
+    });
+  } catch (error) {
+    if (!input.llm?.required) throw error;
+    llmResult = undefined;
+  }
 
   if (!llmResult?.items.length) return baseline;
 
@@ -90,6 +96,7 @@ function planTestMatrixByRules(input: TestMatrixInput): TestMatrixItem[] {
       status: 'not_run',
     });
 
+    matrix.push(...planRiskSpecificFallbackItems(input));
     return matrix;
   }
 
@@ -172,6 +179,85 @@ function planTestMatrixByRules(input: TestMatrixInput): TestMatrixItem[] {
   }
 
   return matrix;
+}
+
+function planRiskSpecificFallbackItems(input: TestMatrixInput): TestMatrixItem[] {
+  if (input.changeAnalysis.riskLevel !== 'high') return [];
+
+  const text = [
+    input.context.diffText,
+    input.changeAnalysis.summary,
+    ...input.changeAnalysis.riskReasons,
+    ...input.changeAnalysis.impactedApis,
+  ].join('\n').toLowerCase();
+
+  const items: TestMatrixItem[] = [];
+  if (/authorization|\bauth\b|app[_-]?code|鉴权|认证/.test(text)) {
+    items.push({
+      id: 'RISK-AUTH-001',
+      source: 'diff',
+      claim: 'authorization header 与 app_code 解析必须保持可信来源约束，不能被伪造或污染下游标签。',
+      risk: 'high',
+      layers: ['static'],
+      method: '执行目标项目中覆盖 authorization/app_code/header 解析分支的专项测试；如果没有现成用例，应生成或补充最小复现用例后运行。',
+      oracle: '伪造 authorization header 不能绕过鉴权，解析失败不能回退为错误调用方身份，BKSecAI AppCode 标签保持预期语义。',
+      evidenceRequired: ['process_log'],
+      status: 'not_run',
+    });
+  }
+
+  if (/bkaisec|sensitive|content[_ -]?check|内容检查|敏感|安全检测/.test(text)) {
+    items.push({
+      id: 'RISK-BKAISEC-001',
+      source: 'diff',
+      claim: 'BKSecAI 或敏感内容检测开关变化不能导致安全检查被无条件跳过。',
+      risk: 'high',
+      layers: ['static'],
+      method: '执行覆盖 bkaisec_upstream_enabled、上游检测失败、本地内容检查回退路径的专项测试。',
+      oracle: '仅当上游安全检测明确生效时才允许跳过本地检查；上游未启用、失败或缺失时仍执行敏感内容检测。',
+      evidenceRequired: ['process_log'],
+      status: 'not_run',
+    });
+  }
+
+  if (/get_requests_error_message|error message|upstream error|错误消息|响应体|泄露/.test(text)) {
+    items.push({
+      id: 'RISK-ERROR-001',
+      source: 'diff',
+      claim: '上游错误消息归一化不能泄露内部响应细节，也不能改变既有错误码语义。',
+      risk: 'high',
+      layers: ['static'],
+      method: '执行覆盖 JSON、纯文本、异常对象和缺失字段响应的错误消息归一化专项测试。',
+      oracle: '返回给调用方的错误消息稳定、可预期，且不包含未授权内部字段或原始敏感响应体。',
+      evidenceRequired: ['process_log'],
+      status: 'not_run',
+    });
+  }
+
+  if (/x-bkaisec|label|header|标签|透传/.test(text)) {
+    items.push({
+      id: 'RISK-HEADER-001',
+      source: 'diff',
+      claim: 'BKSecAI label/header 透传语义必须与调用方身份和策略预期一致。',
+      risk: 'high',
+      layers: ['static'],
+      method: '执行覆盖默认 header、自定义 header、BKSecAI label 覆盖优先级和空值跳过的专项测试。',
+      oracle: 'header 合并顺序、AppCode 标签来源和空值处理均符合兼容性预期。',
+      evidenceRequired: ['process_log'],
+      status: 'not_run',
+    });
+  }
+
+  return dedupeById(items);
+}
+
+function dedupeById(items: TestMatrixItem[]): TestMatrixItem[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    if (seen.has(item.id)) return false;
+    seen.add(item.id);
+    return true;
+  });
 }
 
 function clip(value: string | undefined, maxLength: number): string | undefined {

@@ -4,7 +4,7 @@ import type { JsonLlmClient } from '../llm/types.js';
 import { safeGenerateJson } from '../llm/safeGenerate.js';
 import { z } from 'zod';
 
-const HIGH_RISK_KEYWORDS = ['price', 'amount', 'coupon', 'discount', 'payment', 'order', 'auth', 'permission', 'delete'];
+const HIGH_RISK_KEYWORDS = ['price', 'amount', 'coupon', 'discount', 'payment', 'order', 'auth', 'authorization', 'permission', 'delete', 'bkaisec', 'sensitive'];
 const LLM_CHANGE_ANALYSIS_SCHEMA = z.object({
   summary: z.string().min(1),
   riskLevel: z.enum(['low', 'medium', 'high']),
@@ -71,6 +71,28 @@ function analyzeChangeByRules(context: CollectedContext): ChangeAnalysis {
   if (fullText.includes('payment') || fullText.includes('支付')) {
     impactedJourneys.add('payment authorization');
     riskReasons.push('涉及支付链路或支付依赖调用。');
+  }
+
+  if (/chat[_ -]?completion|chat\/completions|\/v1\/chat\/completions/.test(fullText)) {
+    impactedApis.add('/openai/v1/chat/completions');
+    impactedApis.add('/v1/chat/completions');
+  }
+
+  if (/embedding|embeddings/.test(fullText)) {
+    impactedApis.add('/openai/v1/embeddings');
+    impactedApis.add('/v1/embeddings');
+  }
+
+  if (/authorization|app[_-]?code|bk_app_code/.test(fullText)) {
+    riskReasons.push('涉及 authorization/app_code 鉴权语义，可能影响调用方身份、标签透传或下游鉴权。');
+  }
+
+  if (/bkaisec|sensitive|content[_ -]?check|内容检查|敏感/.test(fullText)) {
+    riskReasons.push('涉及 BKSecAI 或敏感内容检测逻辑，可能导致内容安全检查缺失或绕过。');
+  }
+
+  if (/get_requests_error_message|error message|upstream error|错误消息|响应体/.test(fullText)) {
+    riskReasons.push('涉及上游错误消息归一化，可能泄露内部响应细节或改变调用方错误处理。');
   }
 
   if (hasFrontend && hasBackend) {

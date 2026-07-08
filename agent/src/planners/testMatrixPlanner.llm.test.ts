@@ -171,6 +171,82 @@ test('planTestMatrixWithLlm uses generic static checks for non-demo pull request
   assert.equal(matrix[0]?.status, 'not_run');
 });
 
+test('planTestMatrixWithLlm adds risk-specific fallback items for high-risk gateway diffs', async () => {
+  const matrix = await planTestMatrixWithLlm({
+    context: {
+      diffText: [
+        'diff --git a/src/gateway/aidev_gateway/services.py b/src/gateway/aidev_gateway/services.py',
+        '+ authorization = request.headers.get("authorization")',
+        '+ bkaisec_upstream_enabled = True',
+        '+ X-Bkaisec-label-AppCode',
+        'diff --git a/src/gateway/aidev_gateway/utils.py b/src/gateway/aidev_gateway/utils.py',
+        '+ get_requests_error_message(response)',
+      ].join('\n'),
+      changedPaths: [
+        'src/gateway/aidev_gateway/services.py',
+        'src/gateway/aidev_gateway/utils.py',
+      ],
+      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'execute', outDir: 'reports' },
+      source: { type: 'gitlab-mr', url: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', title: 'BKSecAI' },
+    },
+    contract: minimalContract(),
+    changeAnalysis: {
+      summary: 'authorization header、BKSecAI 内容检查和错误消息处理变化',
+      riskLevel: 'high',
+      changedFiles: [],
+      impactedApis: ['/openai/v1/chat/completions'],
+      impactedPages: [],
+      impactedJourneys: [],
+      riskReasons: [
+        '从 authorization header 解析 app_code 缺乏签名校验。',
+        'bkaisec_upstream_enabled 可能跳过内容检查。',
+        '错误消息可能泄露上游响应细节。',
+      ],
+    },
+    mockPlan: [],
+  });
+
+  assert.ok(matrix.some((item) => item.id === 'RISK-AUTH-001'));
+  assert.ok(matrix.some((item) => item.id === 'RISK-BKAISEC-001'));
+  assert.ok(matrix.some((item) => item.id === 'RISK-ERROR-001'));
+  assert.ok(matrix.every((item) => item.status === 'not_run'));
+});
+
+test('planTestMatrixWithLlm keeps fallback matrix when required LLM returns invalid planning JSON', async () => {
+  const llm: JsonLlmClient = {
+    enabled: true,
+    required: true,
+    async generateJson() {
+      throw new Error('LLM response for test-matrix-planning was not valid schema JSON');
+    },
+  };
+
+  const matrix = await planTestMatrixWithLlm({
+    context: {
+      diffText: 'diff --git a/src/gateway/aidev_gateway/services.py b/src/gateway/aidev_gateway/services.py\n+ authorization\n+ bkaisec_upstream_enabled',
+      changedPaths: ['src/gateway/aidev_gateway/services.py'],
+      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'execute', outDir: 'reports' },
+      source: { type: 'gitlab-mr', url: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', title: 'BKSecAI' },
+    },
+    contract: minimalContract(),
+    changeAnalysis: {
+      summary: 'authorization header 与 BKSecAI 逻辑变化',
+      riskLevel: 'high',
+      changedFiles: [],
+      impactedApis: ['/openai/v1/chat/completions'],
+      impactedPages: [],
+      impactedJourneys: [],
+      riskReasons: ['authorization header 变化', 'BKSecAI 内容检查变化'],
+    },
+    mockPlan: [],
+    llm,
+  });
+
+  assert.ok(matrix.some((item) => item.id === 'G-001'));
+  assert.ok(matrix.some((item) => item.id === 'RISK-AUTH-001'));
+  assert.ok(matrix.some((item) => item.id === 'RISK-BKAISEC-001'));
+});
+
 function minimalContract(): DeployContract {
   return {
     app: { name: 'demo', repoRoot: '.' },

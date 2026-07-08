@@ -3,7 +3,7 @@ import type { CollectedContext } from '../collectors/contextCollector.js';
 import { executeApiMatrixItem } from './apiExecutor.js';
 import { executeBrowserMatrixItem } from './browserExecutor.js';
 import { executeMockMatrixItem } from './mockVerifier.js';
-import { executeNativeProjectMatrixItem } from './nativeProjectExecutor.js';
+import { executeNativeProjectMatrixItem, executeNativeProjectMatrixItems } from './nativeProjectExecutor.js';
 
 export async function executeMatrix(input: {
   matrix: TestMatrixItem[];
@@ -16,12 +16,23 @@ export async function executeMatrix(input: {
     return input.matrix.map((item) => simulate(item));
   }
 
+  const staticOnlyItems = input.matrix.filter(isStaticOnlyMatrixItem);
+  const staticOnlyResults = staticOnlyItems.length > 0
+    ? await executeNativeProjectMatrixItems({ items: staticOnlyItems, context: input.context })
+    : [];
+  const staticOnlyById = new Map(staticOnlyResults.map((item) => [item.id, item]));
+
   const executed: TestMatrixItem[] = [];
   for (const item of input.matrix) {
-    executed.push(await executeOne({ item, contract: input.contract, context: input.context, testRunId: input.testRunId }));
+    const staticOnlyResult = staticOnlyById.get(item.id);
+    executed.push(staticOnlyResult ?? await executeOne({ item, contract: input.contract, context: input.context, testRunId: input.testRunId }));
   }
 
   return executed;
+}
+
+function isStaticOnlyMatrixItem(item: TestMatrixItem): boolean {
+  return item.layers.length === 1 && item.layers.includes('static');
 }
 
 async function executeOne(input: {
