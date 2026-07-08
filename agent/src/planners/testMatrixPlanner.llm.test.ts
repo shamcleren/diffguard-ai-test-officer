@@ -102,6 +102,49 @@ test('planTestMatrixWithLlm accepts executable native commands planned by LLM', 
   assert.deepEqual(item?.env, { MYSQL_HOST: 'host.docker.internal', MYSQL_PORT: '3307' });
 });
 
+test('planTestMatrixWithLlm fills conservative defaults for partial LLM candidates', async () => {
+  const llm: JsonLlmClient = {
+    enabled: true,
+    async generateJson(input) {
+      return input.schema.parse({
+        items: [{
+          id: 'LLM-PARTIAL-001',
+          claim: 'Gateway auth headers should remain normalized.',
+          layers: ['static'],
+          evidenceRequired: ['process_log'],
+        }],
+      }) as z.infer<typeof input.schema>;
+    },
+  };
+
+  const matrix = await planTestMatrixWithLlm({
+    context: {
+      diffText: 'diff --git a/src/gateway/aidev_gateway/services.py b/src/gateway/aidev_gateway/services.py\n+ auth',
+      changedPaths: ['src/gateway/aidev_gateway/services.py'],
+      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'dry-run', outDir: 'reports' },
+      source: { type: 'gitlab-mr', url: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', title: 'BKSecAI' },
+    },
+    contract: minimalContract(),
+    changeAnalysis: {
+      summary: 'gateway auth change',
+      riskLevel: 'high',
+      changedFiles: [],
+      impactedApis: [],
+      impactedPages: [],
+      impactedJourneys: [],
+      riskReasons: ['auth'],
+    },
+    mockPlan: [],
+    llm,
+  });
+
+  const item = matrix.find((entry) => entry.id === 'LLM-PARTIAL-001');
+  assert.equal(item?.source, 'diff');
+  assert.equal(item?.risk, 'medium');
+  assert.equal(item?.method, '根据 diff 和项目契约执行对应的自动化验证。');
+  assert.equal(item?.oracle, '相关自动化验证通过，且关键行为符合变更预期。');
+});
+
 test('planTestMatrixWithLlm uses generic static checks for non-demo pull requests', async () => {
   const matrix = await planTestMatrixWithLlm({
     context: {

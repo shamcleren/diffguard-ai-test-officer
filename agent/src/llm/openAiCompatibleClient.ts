@@ -24,26 +24,31 @@ export class OpenAICompatibleJsonClient implements JsonLlmClient {
       throw new Error('LLM config is missing baseUrl, apiKey, or model.');
     }
 
-    const response = await this.fetchImpl(new URL('/chat/completions', this.config.baseUrl), {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${this.config.apiKey}`,
-        Authorization: `Bearer ${this.config.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: this.config.model,
-        messages: [
-          { role: 'system', content: `${input.systemPrompt}\n\nReturn only valid JSON. Do not wrap it in Markdown.` },
-          { role: 'user', content: input.userPrompt },
-        ],
-        temperature: input.temperature ?? 0.1,
-        stream: false,
-        response_format: { type: 'json_object' },
-        max_tokens: input.maxTokens ?? 2000,
-      }),
-      signal: AbortSignal.timeout(this.config.timeoutMs),
-    });
+    let response: Response;
+    try {
+      response = await this.fetchImpl(new URL('/chat/completions', this.config.baseUrl), {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          Authorization: `Bearer ${this.config.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: this.config.model,
+          messages: [
+            { role: 'system', content: buildJsonSystemPrompt(input.systemPrompt) },
+            { role: 'user', content: input.userPrompt },
+          ],
+          temperature: input.temperature ?? 0.1,
+          stream: false,
+          response_format: { type: 'json_object' },
+          max_tokens: input.maxTokens ?? 2000,
+        }),
+        signal: AbortSignal.timeout(this.config.timeoutMs),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`LLM request failed for ${input.task}: ${message}`);
+    }
 
     if (!response.ok) {
       const body = await response.text().catch(() => '');
@@ -54,8 +59,24 @@ export class OpenAICompatibleJsonClient implements JsonLlmClient {
     const content = payload.choices?.[0]?.message?.content;
     if (!content) throw new Error(`LLM response for ${input.task} did not include message content.`);
 
-    return input.schema.parse(parseJsonContent(content));
+    try {
+      return input.schema.parse(parseJsonContent(content));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`LLM response for ${input.task} was not valid schema JSON: ${message}`);
+    }
   }
+}
+
+function buildJsonSystemPrompt(systemPrompt: string): string {
+  return [
+    systemPrompt,
+    'Return strict JSON only.',
+    'The response must be a single JSON object parseable by JSON.parse without repair.',
+    'Do not wrap the JSON in Markdown or code fences.',
+    'Do not include raw line breaks inside string values; use arrays for lists and keep string values single-line.',
+    'Example valid JSON output: {"summary":"single line","riskReasons":["reason one","reason two"]}',
+  ].join('\n\n');
 }
 
 function parseJsonContent(content: string): unknown {

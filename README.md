@@ -66,8 +66,10 @@ reports/report.md
 DiffGuard 会自动读取仓库根目录 `.env.local`。DeepSeek 使用 OpenAI-compatible Chat Completions API，最小配置：
 
 ```bash
-OPENAI_API_KEY=...
+DEEPSEEK_API_KEY=...
 ```
+
+`OPENAI_API_KEY` 仍作为兼容兜底读取，但推荐使用 `DEEPSEEK_API_KEY`，避免和本机其他 OpenAI-compatible 工具的环境变量冲突。
 
 可选覆盖：
 
@@ -75,6 +77,7 @@ OPENAI_API_KEY=...
 LLM_PROVIDER=deepseek
 LLM_BASE_URL=https://api.deepseek.com
 LLM_MODEL=deepseek-v4-pro
+LLM_TIMEOUT_MS=120000
 LLM_ENABLED=true
 ```
 

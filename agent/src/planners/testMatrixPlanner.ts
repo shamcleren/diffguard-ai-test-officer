@@ -16,12 +16,12 @@ export interface TestMatrixInput {
 const LLM_TEST_MATRIX_SCHEMA = z.object({
   items: z.array(z.object({
     id: z.string().min(1),
-    source: z.enum(['diff', 'requirement', 'regression', 'observability']),
+    source: z.enum(['diff', 'requirement', 'regression', 'observability']).default('diff'),
     claim: z.string().min(1),
-    risk: z.enum(['low', 'medium', 'high']),
+    risk: z.enum(['low', 'medium', 'high']).default('medium'),
     layers: z.array(z.enum(['api', 'browser', 'database', 'mock', 'observability', 'static'])).min(1),
-    method: z.string().min(1),
-    oracle: z.string().min(1),
+    method: z.string().min(1).default('根据 diff 和项目契约执行对应的自动化验证。'),
+    oracle: z.string().min(1).default('相关自动化验证通过，且关键行为符合变更预期。'),
     evidenceRequired: z.array(z.string()).default([]),
     commands: z.array(z.string().min(1)).optional(),
     workdir: z.string().min(1).optional(),

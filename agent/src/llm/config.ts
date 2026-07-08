@@ -16,7 +16,7 @@ export async function loadLlmConfig(options: LoadLlmConfigOptions = {}): Promise
   const explicitlyDisabled = parseBoolean(env.LLM_ENABLED) === false || mode === 'off';
   const provider = normalizeProvider(env.LLM_PROVIDER);
   const command = env.CODEAGENT_COMMAND;
-  const apiKey = firstDefined(env.DEEPSEEK_API_KEY, env.OPENAI_API_KEY, env.LLM_API_KEY);
+  const apiKey = firstDefined(env.DEEPSEEK_API_KEY, env.LLM_API_KEY, env.OPENAI_API_KEY);
   const enabled = !explicitlyDisabled && (provider === 'codeagent' ? Boolean(command) : Boolean(apiKey));
 
   return {
@@ -26,7 +26,7 @@ export async function loadLlmConfig(options: LoadLlmConfigOptions = {}): Promise
     baseUrl: firstDefined(env.LLM_BASE_URL, env.DEEPSEEK_BASE_URL, env.OPENAI_BASE_URL) ?? defaultBaseUrl(provider),
     apiKey: enabled ? apiKey : undefined,
     model: firstDefined(env.LLM_MODEL, env.DEEPSEEK_MODEL, env.OPENAI_MODEL) ?? defaultModel(provider),
-    timeoutMs: parsePositiveInt(env.LLM_TIMEOUT_MS) ?? 30_000,
+    timeoutMs: parsePositiveInt(env.LLM_TIMEOUT_MS) ?? 120_000,
     command,
   };
 }
