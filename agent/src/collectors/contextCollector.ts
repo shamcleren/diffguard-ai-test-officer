@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import type { WorkflowInput } from '../types.js';
-import { collectGitHubPullRequest } from '../github/pullRequestCollector.js';
+import { collectGitHubPullRequest, type GitHubPullRequestContext } from '../github/pullRequestCollector.js';
+import { collectGitLabMergeRequest, isGitLabMergeRequestUrl, type GitLabMergeRequestContext } from '../gitlab/mergeRequestCollector.js';
 
 export interface CollectedContext {
   diffText: string;
@@ -8,18 +9,27 @@ export interface CollectedContext {
   changedPaths: string[];
   rawInput: WorkflowInput;
   source?: {
-    type: 'file' | 'github-pr';
+    type: 'file' | 'github-pr' | 'gitlab-mr';
     url?: string;
     title?: string;
+    cloneUrl?: string;
     baseRef?: string;
     baseSha?: string;
+    headRef?: string;
     headSha?: string;
     validationCommands?: string[];
   };
 }
 
-export async function collectContext(input: WorkflowInput): Promise<CollectedContext> {
-  const prContext = input.prUrl ? await collectGitHubPullRequest(input.prUrl) : undefined;
+export interface ContextCollectorOptions {
+  collectGitHubPullRequest?: typeof collectGitHubPullRequest;
+  collectGitLabMergeRequest?: typeof collectGitLabMergeRequest;
+}
+
+type PullRequestContext = GitHubPullRequestContext | GitLabMergeRequestContext;
+
+export async function collectContext(input: WorkflowInput, options: ContextCollectorOptions = {}): Promise<CollectedContext> {
+  const prContext = input.prUrl ? await collectPullRequest(input.prUrl, options) : undefined;
   if (!input.diffPath && !prContext) {
     throw new Error('Either --diff or --pr-url is required.');
   }
@@ -38,16 +48,39 @@ export async function collectContext(input: WorkflowInput): Promise<CollectedCon
     requirementText,
     changedPaths,
     rawInput: input,
-    source: prContext
-      ? {
-          type: 'github-pr',
-          url: prContext.url,
-          title: prContext.title,
-          baseRef: prContext.baseRef,
-          baseSha: prContext.baseSha,
-          headSha: prContext.headSha,
-          validationCommands: prContext.validationCommands,
-        }
-      : { type: 'file' },
+    source: prContext ? toSource(prContext) : { type: 'file' },
+  };
+}
+
+async function collectPullRequest(prUrl: string, options: ContextCollectorOptions): Promise<PullRequestContext> {
+  return isGitLabMergeRequestUrl(prUrl)
+    ? (options.collectGitLabMergeRequest ?? collectGitLabMergeRequest)(prUrl)
+    : (options.collectGitHubPullRequest ?? collectGitHubPullRequest)(prUrl);
+}
+
+function toSource(prContext: PullRequestContext): NonNullable<CollectedContext['source']> {
+  if ('projectPath' in prContext) {
+    return {
+      type: 'gitlab-mr',
+      url: prContext.url,
+      title: prContext.title,
+      cloneUrl: prContext.cloneUrl,
+      baseRef: prContext.baseRef,
+      baseSha: prContext.baseSha,
+      headRef: prContext.headRef,
+      headSha: prContext.headSha,
+      validationCommands: prContext.validationCommands,
+    };
+  }
+
+  return {
+    type: 'github-pr',
+    url: prContext.url,
+    title: prContext.title,
+    cloneUrl: `https://github.com/${prContext.owner}/${prContext.repo}.git`,
+    baseRef: prContext.baseRef,
+    baseSha: prContext.baseSha,
+    headSha: prContext.headSha,
+    validationCommands: prContext.validationCommands,
   };
 }

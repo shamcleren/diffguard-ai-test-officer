@@ -113,6 +113,28 @@ npm run agent -- run \
 
 传入 `/pulls` 列表时，DiffGuard 会取当前第一个 open PR 作为场景；传入 `/pull/<number>` 时会固定采集该 PR。公开仓库无需 token；如果遇到 GitHub rate limit，可设置 `GITHUB_TOKEN`。
 
+## Gongfeng / GitLab MR 场景
+
+DiffGuard 支持 GitLab 风格 MR URL，并会按 URL 自动采集 MR 元数据、diff、target/source branch，再在临时 clone 中做 base/head 对比：
+
+```bash
+npm run agent -- run \
+  --pr-url https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505 \
+  --contract ai-test.yaml \
+  --mode execute \
+  --llm required
+```
+
+Gongfeng 当前可用 API 入口是 GitLab v3；如果 v4 不可用，collector 会自动降级到 v3。私有项目需要只读 API token：
+
+```bash
+GONGFENG_TOKEN=...
+# or
+GITLAB_TOKEN=...
+```
+
+没有 token 时，DiffGuard 会把它视为 MR 数据源环境失败，不能把失败归因到目标 MR。PR/MR 正文只作为参考，测试矩阵和原生命令选择以 diff、分支和 LLM 结构化规划为主。
+
 ## 真实执行版本
 
 先启动示例业务系统和支付 mock：
