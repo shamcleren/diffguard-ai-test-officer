@@ -14,7 +14,8 @@ export type AgentEvent =
     contextWindowTokens?: number;
     at: string;
   }
-  | { type: 'warning' | 'error'; message: string; at: string };
+  | { type: 'warning'; message: string; at: string }
+  | { type: 'error'; message: string; at: string };
 
 export interface AgentCapabilities {
   protocol?: 'acp-v1';

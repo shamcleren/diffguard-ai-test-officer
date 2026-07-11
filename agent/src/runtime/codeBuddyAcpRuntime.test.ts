@@ -77,6 +77,19 @@ test('rejects non-positive output, line, and event limits', () => {
   }
 });
 
+test('rejects event budgets that cannot retain warning and critical audit events', () => {
+  for (const [limits, expected] of [
+    [{ maxEventCount: 1 }, /maxEventCount must be at least 2/i],
+    [{ maxEventBytes: 2_047 }, /maxEventBytes must be at least 2048/i],
+  ] as const) {
+    assert.throws(() => createRuntime([], 1_000, {}, limits), expected);
+  }
+});
+
+test('accepts the exact event budget minimum', () => {
+  assert.doesNotThrow(() => createRuntime([], 1_000, {}, { maxEventCount: 2, maxEventBytes: 2_048 }));
+});
+
 test('exposes initialize failures as normalized connection errors', async () => {
   const runtime = createRuntime(['--initialize-error']);
   try {
@@ -470,7 +483,7 @@ test('event flood is bounded with one warning while preserving permission outcom
   const directory = await createTempDirectory(context);
   const pidFile = join(directory, 'fake.pid');
   const maxEventCount = 8;
-  const maxEventBytes = 1_200;
+  const maxEventBytes = 2_048;
   const runtime = createRuntime(['--event-flood'], 1_000, { FAKE_ACP_PID_FILE: pidFile }, {
     maxEventCount,
     maxEventBytes,
@@ -483,6 +496,30 @@ test('event flood is bounded with one warning while preserving permission outcom
     assert.equal(result.events.filter((event) => event.type === 'warning'
       && /events truncated/i.test(event.message)).length, 1);
     assert(result.events.some((event) => event.type === 'permission' && event.outcome === 'denied'));
+  } finally {
+    await runtime.dispose();
+  }
+  const pid = Number(await readFile(pidFile, 'utf8'));
+  await waitForProcessExit(pid);
+  assert.equal(isProcessRunning(pid), false);
+});
+
+test('oversized permission retains a bounded denied audit event under default limits', async (context) => {
+  const directory = await createTempDirectory(context);
+  const pidFile = join(directory, 'fake.pid');
+  const runtime = createRuntime(['--oversized-permission'], 2_000, { FAKE_ACP_PID_FILE: pidFile });
+  try {
+    const result = await generate(runtime, 'oversized-permission');
+    assert.deepEqual(result.value, { ok: true });
+    const permission = result.events.find((event) => event.type === 'permission');
+    assert(permission?.type === 'permission');
+    assert(permission.action.startsWith('oversized-action-prefix-界'));
+    assert(permission.action.endsWith('...[truncated]'));
+    assert.equal(permission.outcome, 'denied');
+    assert.doesNotMatch(permission.action, /\uFFFD/);
+    assert.equal(result.events.filter((event) => event.type === 'warning'
+      && /events truncated/i.test(event.message)).length, 1);
+    assert(eventBytes(result.events) <= 2_048);
   } finally {
     await runtime.dispose();
   }

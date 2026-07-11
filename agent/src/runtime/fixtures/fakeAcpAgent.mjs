@@ -145,15 +145,18 @@ const app = acp
       }
     }
 
-    const toolCalls = ['fake-tool-1', 'fake-tool-2'];
-    await Promise.all(toolCalls.map((toolCallId) => client.notify(acp.methods.client.session.update, {
+    const toolCalls = mode === '--oversized-permission'
+      ? [{ id: 'oversized-tool', title: `oversized-action-prefix-${'界'.repeat(200_000)}` }]
+      : ['fake-tool-1', 'fake-tool-2'].map((id) => ({ id, title: 'Attempt a mutation' }));
+    await Promise.all(toolCalls.map(({ id, title }) => client.notify(acp.methods.client.session.update, {
       sessionId: params.sessionId,
-      update: { sessionUpdate: 'tool_call', toolCallId, title: 'Attempt a mutation', kind: 'edit', status: 'pending' },
+      update: { sessionUpdate: 'tool_call', toolCallId: id, title, kind: 'edit', status: 'pending' },
     })));
-    const permissions = await Promise.all(toolCalls.map((toolCallId) => requestMutationPermission(
+    const permissions = await Promise.all(toolCalls.map(({ id, title }) => requestMutationPermission(
       client,
       params.sessionId,
-      toolCallId,
+      id,
+      title,
     )));
     if (permissions.some((permission) => permission.outcome.outcome !== 'selected'
       || permission.outcome.optionId !== 'reject')) {
@@ -204,10 +207,10 @@ const app = acp
 const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
 app.connect(stream);
 
-function requestMutationPermission(client, sessionId, toolCallId) {
+function requestMutationPermission(client, sessionId, toolCallId, title) {
   return client.request(acp.methods.client.session.requestPermission, {
     sessionId,
-    toolCall: { toolCallId, title: 'Attempt a mutation', kind: 'edit', status: 'pending' },
+    toolCall: { toolCallId, title, kind: 'edit', status: 'pending' },
     options: [
       { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
       { optionId: 'reject', name: 'Reject', kind: 'reject_once' },

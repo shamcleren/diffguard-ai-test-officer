@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import { assertPositiveSafeInteger } from './boundedStreams.js';
+import { assertEventBudgetFeasible } from './boundedEvents.js';
 
 const DEFAULT_MAX_STRUCTURED_OUTPUT_BYTES = 1024 * 1024;
 const DEFAULT_MAX_ACP_LINE_BYTES = 1024 * 1024;
@@ -47,6 +48,5 @@ function validateCodeBuddyAcpConfig(config: NormalizedCodeBuddyAcpConfig): void 
   assertPositiveSafeInteger(config.timeoutMs, 'CodeBuddy ACP timeoutMs');
   assertPositiveSafeInteger(config.maxStructuredOutputBytes, 'CodeBuddy ACP maxStructuredOutputBytes');
   assertPositiveSafeInteger(config.maxAcpLineBytes, 'CodeBuddy ACP maxAcpLineBytes');
-  assertPositiveSafeInteger(config.maxEventCount, 'CodeBuddy ACP maxEventCount');
-  assertPositiveSafeInteger(config.maxEventBytes, 'CodeBuddy ACP maxEventBytes');
+  assertEventBudgetFeasible(config.maxEventCount, config.maxEventBytes);
 }
