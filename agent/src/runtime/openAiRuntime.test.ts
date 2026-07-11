@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { z } from 'zod';
 import type { GenerateJsonInput, JsonLlmClient } from '../llm/types.js';
+import { DEFAULT_DIAGNOSTIC_MAX_FIELD_CHARS } from './diagnosticSanitizer.js';
 import { OpenAiRuntime, OpenAiRuntimeError } from './openAiRuntime.js';
 
 const resultSchema = z.object({ summary: z.string(), score: z.number() });
@@ -117,7 +118,7 @@ test('OpenAiRuntime sanitizes bounded task-specific API rejection errors', async
       assert.ok(error instanceof OpenAiRuntimeError);
       assert.match(error.message, /security-review/);
       assert.doesNotMatch(error.message, /sk-sensitive-value/);
-      assert.ok(error.message.length < responseBody.length);
+      assert.ok(error.message.length <= DEFAULT_DIAGNOSTIC_MAX_FIELD_CHARS);
       assert.match(error.message, /\[REDACTED\]|\[truncated\]/);
       return true;
     },

@@ -54,6 +54,7 @@ export class OpenAiRuntime implements AgentRuntime {
     return API_CAPABILITIES;
   }
 
+  /** rawText is canonical JSON of the schema-validated output, not the provider's original response text. */
   async generateStructured<T extends z.ZodTypeAny>(
     input: StructuredTurnInput<T>,
   ): Promise<StructuredTurnResult<z.infer<T>>> {

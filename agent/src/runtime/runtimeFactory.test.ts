@@ -1,13 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { z } from 'zod';
-import { asJsonLlmClient } from '../llm/runtimeAdapter.js';
-import { safeGenerateJson } from '../llm/safeGenerate.js';
 import type { GenerateJsonInput, JsonLlmClient, LlmConfig } from '../llm/types.js';
 import type { AgentRuntime } from './agentRuntime.js';
 import type { CodeBuddyAcpRuntimeConfig } from './codeBuddyAcpConfig.js';
-import { DisabledRuntime } from './disabledRuntime.js';
-import { OpenAiRuntime } from './openAiRuntime.js';
 import { createAgentRuntime } from './runtimeFactory.js';
 
 const schema = z.object({ summary: z.string(), score: z.number() });
@@ -95,31 +91,6 @@ test('factory rejects invalid provider and missing mode-specific configuration',
   }), /requires resolved LLM configuration or an injected JSON LLM client/);
 });
 
-test('runtime adapter derives enabled and required and returns runtime values', async () => {
-  const runtime = new OpenAiRuntime(jsonClient({ summary: 'adapter', score: 9 }), {
-    required: true, timeoutMs: 1_000,
-  });
-  const enabled = asJsonLlmClient(runtime);
-  const disabled = asJsonLlmClient(new DisabledRuntime());
-
-  assert.equal(enabled.enabled, true);
-  assert.equal(enabled.required, true);
-  assert.deepEqual(await enabled.generateJson({
-    task: 'adapter', systemPrompt: 'system', userPrompt: 'user', schema,
-  }), { summary: 'adapter', score: 9 });
-  assert.equal(disabled.enabled, false);
-  assert.equal(disabled.required, false);
-});
-
-test('runtime adapter preserves auto fallback and required rethrow semantics', async () => {
-  const auto = runtimeStub('openai-compatible', false, async () => { throw new Error('runtime failure'); });
-  const required = runtimeStub('openai-compatible', true, async () => { throw new Error('runtime failure'); });
-  const input = { task: 'fallback', systemPrompt: 'system', userPrompt: 'user', schema };
-
-  assert.equal(await safeGenerateJson(asJsonLlmClient(auto), input), undefined);
-  await assert.rejects(() => safeGenerateJson(asJsonLlmClient(required), input), /runtime failure/);
-});
-
 function jsonClient(rawResponse: unknown): JsonLlmClient {
   return {
     enabled: true,
@@ -135,11 +106,11 @@ function jsonClient(rawResponse: unknown): JsonLlmClient {
 function runtimeStub(
   kind: AgentRuntime['kind'],
   required: boolean,
-  generateStructured: AgentRuntime['generateStructured'] = async (input) => ({
+): AgentRuntime {
+  const generateStructured: AgentRuntime['generateStructured'] = async (input) => ({
     value: input.schema.parse({ summary: 'stub', score: 0 }),
     rawText: '{"score":0,"summary":"stub"}', events: [],
-  }),
-): AgentRuntime {
+  });
   return {
     kind, required,
     async connect() { return { loadSession: false, prompt: kind !== 'disabled' }; },

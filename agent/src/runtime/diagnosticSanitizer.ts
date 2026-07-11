@@ -2,6 +2,7 @@ const SECRET_ENV_KEY = /secret|token|key|auth|cookie|password/i;
 const ANSI_ESCAPE = /\u001B(?:[@-_]|\[[0-?]*[ -/]*[@-~])/g;
 const CONTROL_CHARACTER = /[\u0000-\u001F\u007F-\u009F]/g;
 const TRUNCATED_SUFFIX = '…[truncated]';
+export const DEFAULT_DIAGNOSTIC_MAX_FIELD_CHARS = 2_048;
 
 export interface DiagnosticSanitizer {
   sanitize(value: unknown): string;
@@ -10,7 +11,7 @@ export interface DiagnosticSanitizer {
 
 export function createDiagnosticSanitizer(
   env: Record<string, string | undefined>,
-  maxFieldChars = 2_048,
+  maxFieldChars = DEFAULT_DIAGNOSTIC_MAX_FIELD_CHARS,
 ): DiagnosticSanitizer {
   if (!Number.isSafeInteger(maxFieldChars) || maxFieldChars <= TRUNCATED_SUFFIX.length) {
     throw new Error('Diagnostic maxFieldChars must be a positive safe integer larger than the truncation marker.');

@@ -54,3 +54,23 @@ test('stringifyCanonicalJson preserves an own __proto__ JSON key', () => {
 
   assert.equal(stringifyCanonicalJson(value), '{"__proto__":"plain-data"}');
 });
+
+test('stringifyCanonicalJson rejects negative zero at root and nested positions', () => {
+  for (const value of [-0, { nested: -0 }, [-0]]) {
+    assert.throws(() => stringifyCanonicalJson(value), CanonicalJsonError);
+  }
+});
+
+test('stringifyCanonicalJson rejects array accessors without invoking them', () => {
+  let getterRuns = 0;
+  const array = [] as unknown[];
+  Object.defineProperty(array, 0, {
+    enumerable: true,
+    configurable: true,
+    get() { getterRuns += 1; return 'hidden'; },
+  });
+  array.length = 1;
+
+  assert.throws(() => stringifyCanonicalJson(array), CanonicalJsonError);
+  assert.equal(getterRuns, 0);
+});

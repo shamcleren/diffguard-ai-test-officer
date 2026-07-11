@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { z } from 'zod';
+import { DEFAULT_DIAGNOSTIC_MAX_FIELD_CHARS } from './diagnosticSanitizer.js';
 import { DisabledRuntime } from './disabledRuntime.js';
 
 const resultSchema = z.object({ summary: z.string(), score: z.number() });
@@ -36,7 +37,7 @@ test('DisabledRuntime sanitizes and bounds secret-bearing task names', async () 
     (error) => {
       assert.ok(error instanceof Error);
       assert.doesNotMatch(error.message, /disabled-secret/);
-      assert.ok(error.message.length < 2_200);
+      assert.ok(error.message.length <= DEFAULT_DIAGNOSTIC_MAX_FIELD_CHARS);
       return true;
     },
   );
