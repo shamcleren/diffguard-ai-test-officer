@@ -6,7 +6,14 @@ export type AgentEvent =
   | { type: 'message' | 'thought'; text: string; at: string }
   | { type: 'tool-call'; id: string; title: string; status: string; at: string }
   | { type: 'permission'; id: string; action: string; outcome: 'allowed' | 'denied'; at: string }
-  | { type: 'usage'; inputTokens?: number; outputTokens?: number; at: string }
+  | {
+    type: 'usage';
+    inputTokens?: number;
+    outputTokens?: number;
+    contextTokens?: number;
+    contextWindowTokens?: number;
+    at: string;
+  }
   | { type: 'warning' | 'error'; message: string; at: string };
 
 export interface AgentCapabilities {

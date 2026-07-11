@@ -6,6 +6,7 @@ import * as acp from '@agentclientprotocol/sdk';
 const mode = process.argv[2] ?? '--normal';
 const sessions = new Map();
 let capabilitiesAreSafe = false;
+let cancelCount = 0;
 
 if (process.env.FAKE_ACP_PID_FILE) {
   writeFileSync(process.env.FAKE_ACP_PID_FILE, String(process.pid));
@@ -20,6 +21,10 @@ const app = acp
     if (!capabilitiesAreSafe) throw new Error('client advertised filesystem or terminal capabilities');
     if (params.clientInfo?.name !== 'DiffGuard' || !params.clientInfo.version) {
       throw new Error('client info was not supplied');
+    }
+    if (mode === '--initialize-error') {
+      process.stderr.write('INITIALIZE_ERROR_STDERR\n');
+      throw new Error('FAKE_INITIALIZE_ERROR');
     }
     return {
       protocolVersion: acp.PROTOCOL_VERSION,
@@ -53,6 +58,9 @@ const app = acp
     });
 
     if (mode === '--hang') {
+      if (process.env.FAKE_ACP_HANG_READY_FILE) {
+        writeFileSync(process.env.FAKE_ACP_HANG_READY_FILE, 'ready');
+      }
       await new Promise((resolve) => {
         session.cancel = resolve;
       });
@@ -60,41 +68,25 @@ const app = acp
       return { stopReason: 'cancelled' };
     }
 
-    await client.notify(acp.methods.client.session.update, {
+    if (mode === '--handler-error') {
+      process.stderr.write('HANDLER_ERROR_STDERR\n');
+      throw new Error('FAKE_HANDLER_ERROR');
+    }
+
+    const toolCalls = ['fake-tool-1', 'fake-tool-2'];
+    await Promise.all(toolCalls.map((toolCallId) => client.notify(acp.methods.client.session.update, {
       sessionId: params.sessionId,
-      update: {
-        sessionUpdate: 'tool_call',
-        toolCallId: 'fake-tool',
-        title: 'Attempt a mutation',
-        kind: 'edit',
-        status: 'pending',
-      },
-    });
-    const permission = await client.request(acp.methods.client.session.requestPermission, {
-      sessionId: params.sessionId,
-      toolCall: {
-        toolCallId: 'fake-tool',
-        title: 'Attempt a mutation',
-        kind: 'edit',
-        status: 'pending',
-      },
-      options: [
-        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
-        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
-      ],
-    });
-    if (permission.outcome.outcome !== 'selected' || permission.outcome.optionId !== 'reject') {
+      update: { sessionUpdate: 'tool_call', toolCallId, title: 'Attempt a mutation', kind: 'edit', status: 'pending' },
+    })));
+    const permissions = await Promise.all(toolCalls.map((toolCallId) => requestMutationPermission(
+      client,
+      params.sessionId,
+      toolCallId,
+    )));
+    if (permissions.some((permission) => permission.outcome.outcome !== 'selected'
+      || permission.outcome.optionId !== 'reject')) {
       throw new Error('client did not deny mutation permission');
     }
-    await client.notify(acp.methods.client.session.update, {
-      sessionId: params.sessionId,
-      update: {
-        sessionUpdate: 'tool_call_update',
-        toolCallId: 'fake-tool',
-        title: 'Attempt a mutation',
-        status: 'failed',
-      },
-    });
     await client.notify(acp.methods.client.session.update, {
       sessionId: params.sessionId,
       update: { sessionUpdate: 'usage_update', used: 7, size: 100 },
@@ -107,18 +99,36 @@ const app = acp
         : mode === '--fenced'
           ? '```json\n{"ok":true}\n```'
           : '{"ok":true}';
-    await client.notify(acp.methods.client.session.update, {
-      sessionId: params.sessionId,
-      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
-    });
+    const chunks = mode === '--normal' ? ['{"ok":', 'true}'] : [text];
+    for (const chunk of chunks) {
+      await client.notify(acp.methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } },
+      });
+    }
     return {
       stopReason: 'end_turn',
       usage: { totalTokens: 7, inputTokens: 4, outputTokens: 3 },
     };
   })
   .onNotification(acp.methods.agent.session.cancel, ({ params }) => {
+    cancelCount += 1;
+    if (process.env.FAKE_ACP_CANCEL_COUNT_FILE) {
+      writeFileSync(process.env.FAKE_ACP_CANCEL_COUNT_FILE, String(cancelCount));
+    }
     sessions.get(params.sessionId)?.cancel?.();
   });
 
 const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
 app.connect(stream);
+
+function requestMutationPermission(client, sessionId, toolCallId) {
+  return client.request(acp.methods.client.session.requestPermission, {
+    sessionId,
+    toolCall: { toolCallId, title: 'Attempt a mutation', kind: 'edit', status: 'pending' },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+}

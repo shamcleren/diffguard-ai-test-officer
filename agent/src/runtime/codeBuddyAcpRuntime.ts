@@ -23,6 +23,16 @@ export interface CodeBuddyAcpRuntimeConfig {
   env?: Record<string, string | undefined>;
 }
 
+export class CodeBuddyAcpRuntimeError extends Error {
+  readonly events: readonly AgentEvent[];
+
+  constructor(message: string, events: readonly AgentEvent[], options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'CodeBuddyAcpRuntimeError';
+    this.events = Object.freeze([...events]);
+  }
+}
+
 interface ActiveTurn {
   task: string;
   events: AgentEvent[];
@@ -107,15 +117,16 @@ export class CodeBuddyAcpRuntime implements AgentRuntime {
     try {
       return await Promise.race([this.runTurn(input, turn), timeout]);
     } catch (error) {
+      let failure = error;
       if (timedOut) {
         await timeoutCleanup;
-        throw timeoutError;
-      }
-      if (!this.disposing && errorMessage(error).includes('ACP connection closed')) {
+        failure = timeoutError;
+      } else if (!this.disposing && errorMessage(error).includes('ACP connection closed')) {
         await this.waitForChildExit(100);
       }
-      if (this.childExit && !this.disposing) throw this.childExitError(this.childExit);
-      throw error;
+      if (!timedOut && this.childExit && !this.disposing) failure = this.childExitError(this.childExit);
+      if (!timedOut && failure instanceof acp.RequestError) await nextEventLoopTurn();
+      throw this.createTurnError(turn, failure);
     } finally {
       if (timer) clearTimeout(timer);
       turn.session?.dispose();
@@ -175,8 +186,7 @@ export class CodeBuddyAcpRuntime implements AgentRuntime {
       const unexpectedExit = this.childExit;
       this.connection?.close(error);
       await this.terminateChild();
-      if (unexpectedExit) throw this.childExitError(unexpectedExit);
-      throw error;
+      throw this.createConnectionError(unexpectedExit ? this.childExitError(unexpectedExit) : error);
     }
   }
 
@@ -312,20 +322,35 @@ export class CodeBuddyAcpRuntime implements AgentRuntime {
         events.push({ type: 'thought', text: describePlanUpdate(update), at });
         return '';
       case 'usage_update':
-        events.push({ type: 'usage', inputTokens: update.used, at });
+        events.push({
+          type: 'usage',
+          contextTokens: update.used,
+          contextWindowTokens: update.size,
+          at,
+        });
         return '';
       default:
-        return this.recordExtensionUpdate(update as unknown as Record<string, unknown>, events, at);
+        return '';
     }
   }
 
-  private recordExtensionUpdate(update: Record<string, unknown>, events: AgentEvent[], at: string): string {
-    if (update.sessionUpdate === 'warning' && typeof update.message === 'string') {
-      events.push({ type: 'warning', message: update.message, at });
-    } else if (update.sessionUpdate === 'error' && typeof update.message === 'string') {
-      events.push({ type: 'error', message: update.message, at });
-    }
-    return '';
+  private createTurnError(turn: ActiveTurn, cause: unknown): CodeBuddyAcpRuntimeError {
+    const message = this.failureMessage(`CodeBuddy ACP task "${turn.task}" failed`, cause);
+    turn.events.push({ type: 'error', message, at: now() });
+    return new CodeBuddyAcpRuntimeError(message, turn.events, { cause });
+  }
+
+  private createConnectionError(cause: unknown): CodeBuddyAcpRuntimeError {
+    const message = this.failureMessage('CodeBuddy ACP connection failed', cause);
+    const events: AgentEvent[] = [{ type: 'error', message, at: now() }];
+    return new CodeBuddyAcpRuntimeError(message, events, { cause });
+  }
+
+  private failureMessage(scope: string, cause: unknown): string {
+    const causeMessage = errorMessage(cause);
+    const stderr = this.stderrTail.trim();
+    const stderrContext = stderr && !causeMessage.includes('stderr tail:') ? ` stderr tail:\n${stderr}` : '';
+    return `${scope}: ${causeMessage}.${stderrContext}`;
   }
 
   private async abortTimedOutTurn(turn: ActiveTurn, error: Error): Promise<void> {
@@ -482,9 +507,22 @@ function describePlanUpdate(update: Extract<acp.SessionUpdate, { sessionUpdate: 
 }
 
 function errorMessage(error: unknown): string {
+  if (error instanceof acp.RequestError) {
+    const details = requestErrorDetails(error.data);
+    return details ? `${error.message}: ${details}` : error.message;
+  }
   return error instanceof Error ? error.message : String(error);
+}
+
+function requestErrorDetails(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object' || !('details' in data)) return undefined;
+  return typeof data.details === 'string' ? data.details : undefined;
 }
 
 function now(): string {
   return new Date().toISOString();
+}
+
+function nextEventLoopTurn(): Promise<void> {
+  return new Promise((resolveTurn) => setImmediate(resolveTurn));
 }

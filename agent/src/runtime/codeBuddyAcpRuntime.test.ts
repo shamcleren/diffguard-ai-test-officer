@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
-import { CodeBuddyAcpRuntime } from './codeBuddyAcpRuntime.js';
+import { CodeBuddyAcpRuntime, CodeBuddyAcpRuntimeError } from './codeBuddyAcpRuntime.js';
 
 const fakeAgent = fileURLToPath(new URL('./fixtures/fakeAcpAgent.mjs', import.meta.url));
 const responseSchema = z.object({ ok: z.boolean() });
@@ -23,10 +23,23 @@ test('streams structured JSON and denies ACP permission requests without client 
 
     assert.deepEqual(result.value, { ok: true });
     assert.equal(result.sessionId, 'fake-session');
-    assert(result.events.some((event) => event.type === 'message' && event.text === '{"ok":true}'));
-    assert(result.events.some((event) => event.type === 'permission' && event.outcome === 'denied'));
+    assert.equal(result.rawText, '{"ok":true}');
+    assert.deepEqual(
+      result.events.flatMap((event) => event.type === 'message' ? [event.text] : []),
+      ['{"ok":', 'true}'],
+    );
+    assert.deepEqual(
+      result.events
+        .filter((event) => event.type === 'permission')
+        .map((event) => [event.id, event.outcome])
+        .sort(),
+      [['fake-tool-1', 'denied'], ['fake-tool-2', 'denied']],
+    );
     assert(result.events.some((event) => event.type === 'tool-call'));
-    assert(result.events.some((event) => event.type === 'usage'));
+    assert(result.events.some((event) => event.type === 'usage'
+      && event.contextTokens === 7
+      && event.contextWindowTokens === 100
+      && event.inputTokens === undefined));
     assert(result.events.some((event) => event.type === 'thought' && event.text === 'client-capabilities-empty'));
   } finally {
     await runtime.dispose();
@@ -38,6 +51,23 @@ test('connect and dispose are idempotent', async () => {
   const [first, second] = await Promise.all([runtime.connect(), runtime.connect()]);
   assert.deepEqual(first, second);
   await Promise.all([runtime.dispose(), runtime.dispose()]);
+});
+
+test('exposes initialize failures as normalized connection errors', async () => {
+  const runtime = createRuntime(['--initialize-error']);
+  try {
+    await assert.rejects(runtime.connect(), (error: unknown) => {
+      assert(error instanceof CodeBuddyAcpRuntimeError);
+      assert.match(error.message, /connection failed/i);
+      assert.match(error.message, /FAKE_INITIALIZE_ERROR/);
+      assert.match(error.message, /INITIALIZE_ERROR_STDERR/);
+      assert(error.events.some((event) => event.type === 'error'
+        && event.message.includes('FAKE_INITIALIZE_ERROR')));
+      return true;
+    });
+  } finally {
+    await runtime.dispose();
+  }
 });
 
 test('accepts one JSON document wrapped in a json markdown fence', async () => {
@@ -73,6 +103,42 @@ test('times out a hanging prompt and leaves no fake child process', async (conte
   assert(Date.now() - startedAt < 2_000, 'timeout exceeded bounded wall time');
   await runtime.dispose();
 
+  const pid = Number(await readFile(pidFile, 'utf8'));
+  await waitForProcessExit(pid);
+  assert.equal(isProcessRunning(pid), false);
+});
+
+test('cancel is idempotent and promptly settles an active hanging turn', async (context) => {
+  const directory = await createTempDirectory(context);
+  const pidFile = join(directory, 'fake.pid');
+  const readyFile = join(directory, 'hang.ready');
+  const cancelCountFile = join(directory, 'cancel.count');
+  const runtime = createRuntime(['--hang'], 2_000, {
+    FAKE_ACP_PID_FILE: pidFile,
+    FAKE_ACP_HANG_READY_FILE: readyFile,
+    FAKE_ACP_CANCEL_COUNT_FILE: cancelCountFile,
+  });
+  const turn = runtime.generateStructured({
+    task: 'cancelled-task',
+    systemPrompt: 'Return JSON.',
+    userPrompt: 'Hang.',
+    schema: responseSchema,
+  });
+  try {
+    await waitForFile(readyFile);
+    const cancelStartedAt = Date.now();
+    await Promise.all([runtime.cancel('test'), runtime.cancel('test')]);
+    await assert.rejects(turn, (error: unknown) => {
+      assert(error instanceof CodeBuddyAcpRuntimeError);
+      assert.match(error.message, /cancelled-task.*cancelled/i);
+      assert(error.events.some((event) => event.type === 'warning' && event.message.includes('test')));
+      return true;
+    });
+    assert(Date.now() - cancelStartedAt < 500, 'cancel did not settle promptly');
+    assert.equal(await readFile(cancelCountFile, 'utf8'), '1');
+  } finally {
+    await runtime.dispose();
+  }
   const pid = Number(await readFile(pidFile, 'utf8'));
   await waitForProcessExit(pid);
   assert.equal(isProcessRunning(pid), false);
@@ -123,6 +189,32 @@ test('includes a bounded stderr tail when the ACP child exits abnormally', async
   }
 });
 
+test('exposes prompt handler failures as normalized task-specific runtime errors', async () => {
+  const runtime = createRuntime(['--handler-error']);
+  try {
+    await assert.rejects(
+      runtime.generateStructured({
+        task: 'handler-error-task',
+        systemPrompt: 'Return JSON.',
+        userPrompt: 'Fail in the handler.',
+        schema: responseSchema,
+      }),
+      (error: unknown) => {
+        assert(error instanceof CodeBuddyAcpRuntimeError);
+        assert.match(error.message, /handler-error-task/);
+        assert.match(error.message, /FAKE_HANDLER_ERROR/);
+        assert.match(error.message, /HANDLER_ERROR_STDERR/);
+        assert(error.cause instanceof Error);
+        assert(error.events.some((event) => event.type === 'error'
+          && event.message.includes('FAKE_HANDLER_ERROR')));
+        return true;
+      },
+    );
+  } finally {
+    await runtime.dispose();
+  }
+});
+
 function createRuntime(
   args: string[] = [],
   timeoutMs = 2_000,
@@ -148,6 +240,19 @@ async function waitForProcessExit(pid: number): Promise<void> {
   while (isProcessRunning(pid) && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
+}
+
+async function waitForFile(path: string): Promise<void> {
+  const deadline = Date.now() + 1_000;
+  while (Date.now() < deadline) {
+    try {
+      await access(path);
+      return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+  throw new Error(`Timed out waiting for ${path}`);
 }
 
 function isProcessRunning(pid: number): boolean {
