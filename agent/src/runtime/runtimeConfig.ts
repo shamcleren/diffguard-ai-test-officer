@@ -1,13 +1,15 @@
 import { constants } from 'node:fs';
-import { access } from 'node:fs/promises';
-import { delimiter, extname, isAbsolute, join, resolve, sep } from 'node:path';
+import { access, stat } from 'node:fs/promises';
+import { delimiter, extname, isAbsolute, resolve, sep } from 'node:path';
+import type { AgentRuntimeKind } from './agentRuntime.js';
 
 const DEFAULT_RUNTIME_TIMEOUT_MS = 120_000;
 
-export type RuntimeMode = 'auto' | 'codebuddy-acp' | 'openai-compatible' | 'off';
+export const RUNTIME_MODES = ['auto', 'codebuddy-acp', 'openai-compatible', 'off'] as const;
+export type RuntimeMode = typeof RUNTIME_MODES[number];
 
 export interface RuntimeConfig {
-  mode: 'codebuddy-acp' | 'openai-compatible' | 'disabled';
+  mode: AgentRuntimeKind;
   required: boolean;
   cwd: string;
   timeoutMs: number;
@@ -36,7 +38,8 @@ export async function loadRuntimeConfig(input: LoadRuntimeConfigInput): Promise<
   const findExecutable = input.findExecutable
     ?? ((command: string) => findExecutableOnPath(command, input.cwd, input.env));
   const configuredCommand = nonEmpty(input.env.CODEBUDDY_COMMAND);
-  const codebuddyCommand = await findExecutable(configuredCommand ?? 'codebuddy');
+  const discoveredCommand = await findExecutable(configuredCommand ?? 'codebuddy');
+  const codebuddyCommand = discoveredCommand ? resolve(input.cwd, discoveredCommand) : undefined;
 
   if (codebuddyCommand && (input.mode === 'auto' || input.mode === 'codebuddy-acp')) {
     return {
@@ -90,11 +93,13 @@ async function findExecutableOnPath(
   for (const root of roots) {
     const candidate = hasDirectory
       ? (isAbsolute(command) ? command : resolve(cwd, command))
-      : join(root, command);
+      : resolve(cwd, root, command);
     for (const executable of executableCandidates(candidate, env.PATHEXT)) {
       try {
+        const file = await stat(executable);
+        if (!file.isFile()) continue;
         await access(executable, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
-        return executable;
+        return resolve(executable);
       } catch (error) {
         if (!isUnavailableExecutableError(error)) throw error;
       }

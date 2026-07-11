@@ -7,6 +7,7 @@ test('collectContext preserves GitLab merge request checkout metadata', async ()
     prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',
     contractPath: 'ai-test.yaml',
     mode: 'execute',
+    browserMock: 'deny',
     outDir: 'reports',
   }, {
     collectGitLabMergeRequest: async () => ({

@@ -131,6 +131,7 @@ test('executeNativeProjectMatrixItem checks out a GitLab MR and runs matrix comm
         prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',
         contractPath: 'ai-test.yaml',
         mode: 'execute',
+        browserMock: 'deny',
         outDir: 'reports',
       },
       source: {
@@ -182,6 +183,7 @@ test('executeNativeProjectMatrixItem checks out GitLab head before detecting Pyt
         prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',
         contractPath: 'ai-test.yaml',
         mode: 'execute',
+        browserMock: 'deny',
         outDir: 'reports',
       },
       source: {
@@ -234,6 +236,7 @@ test('executeNativeProjectMatrixItem provisions isolated MySQL env for Django te
         prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',
         contractPath: 'ai-test.yaml',
         mode: 'execute',
+        browserMock: 'deny',
         outDir: 'reports',
       },
       source: {
@@ -387,7 +390,7 @@ test('resolveNativeTestWorkdir uses nearest Go module for changed files', async 
   const workdir = await resolveNativeTestWorkdir(repoDir, {
     diffText: '',
     changedPaths: ['pkg/bkmonitorbeat/tasks/dmesg/event.go'],
-    rawInput: { contractPath: 'ai-test.yaml', mode: 'execute', outDir: 'reports' },
+    rawInput: { contractPath: 'ai-test.yaml', mode: 'execute', browserMock: 'deny', outDir: 'reports' },
   });
 
   assert.equal(workdir, join(repoDir, 'pkg/bkmonitorbeat'));
@@ -404,7 +407,7 @@ test('resolveNativeTestWorkdir uses nearest Python project root for changed test
       'src/gateway/aidev_gateway/services.py',
       'src/gateway/tests/test_services.py',
     ],
-    rawInput: { contractPath: 'ai-test.yaml', mode: 'execute', outDir: 'reports' },
+    rawInput: { contractPath: 'ai-test.yaml', mode: 'execute', browserMock: 'deny', outDir: 'reports' },
   });
 
   assert.equal(workdir, join(repoDir, 'src/gateway'));
@@ -432,6 +435,7 @@ function prContext(): CollectedContext {
       prUrl: 'https://github.com/TencentBlueKing/bkmonitor-datalink/pull/1389',
       contractPath: 'ai-test.yaml',
       mode: 'execute',
+      browserMock: 'deny',
       outDir: 'reports',
     },
     source: {

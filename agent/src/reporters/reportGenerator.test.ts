@@ -99,6 +99,7 @@ function buildReportInput(): ReportInput {
         diffPath: 'diff.patch',
         contractPath: 'ai-test.yaml',
         mode: 'execute',
+        browserMock: 'deny',
         outDir: 'reports/html-test',
       },
       source: {

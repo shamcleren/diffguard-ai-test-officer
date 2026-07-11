@@ -21,6 +21,7 @@ test('evaluateQualityGate requires confirmation when high-risk concerns only hav
         prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',
         contractPath: 'ai-test.yaml',
         mode: 'execute',
+        browserMock: 'deny',
         outDir: 'reports',
       },
       source: {

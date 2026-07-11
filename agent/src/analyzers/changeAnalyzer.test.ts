@@ -6,7 +6,7 @@ test('analyzeChange keeps generic PR summaries free of demo coupon wording', asy
   const analysis = await analyzeChange({
     diffText: 'diff --git a/pkg/query/service.go b/pkg/query/service.go\n+ improve alert query condition',
     changedPaths: ['pkg/query/service.go'],
-    rawInput: { diffPath: 'diff', contractPath: 'ai-test.yaml', mode: 'dry-run', outDir: 'reports' },
+    rawInput: { diffPath: 'diff', contractPath: 'ai-test.yaml', mode: 'dry-run', browserMock: 'deny', outDir: 'reports' },
   });
 
   assert.equal(analysis.riskLevel, 'medium');
@@ -30,7 +30,7 @@ test('analyzeChange identifies gateway LLM APIs from auth and BKSecAI diffs', as
       'src/gateway/aidev_gateway/services.py',
       'src/gateway/aidev_gateway/utils.py',
     ],
-    rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'execute', outDir: 'reports' },
+    rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'execute', browserMock: 'deny', outDir: 'reports' },
   });
 
   assert.equal(analysis.riskLevel, 'high');

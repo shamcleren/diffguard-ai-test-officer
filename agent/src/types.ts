@@ -15,7 +15,7 @@ export interface WorkflowInput {
   mode: 'dry-run' | 'execute' | string;
   llmMode?: 'auto' | 'off' | 'required';
   runtimeMode?: RuntimeMode;
-  browserMock?: 'allow' | 'deny';
+  browserMock: 'allow' | 'deny';
   outDir: string;
 }
 

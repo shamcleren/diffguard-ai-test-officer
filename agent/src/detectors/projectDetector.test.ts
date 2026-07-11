@@ -13,6 +13,7 @@ test('detectProject infers Python API component from changed Python gateway file
       prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',
       contractPath: 'ai-test.yaml',
       mode: 'execute',
+      browserMock: 'deny',
       outDir: 'reports',
     },
   });

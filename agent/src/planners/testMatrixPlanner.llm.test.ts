@@ -29,7 +29,7 @@ test('planTestMatrixWithLlm keeps deterministic matrix and appends validated LLM
       diffText: 'diff --git a/apps/demo-shop-backend/src/coupon.ts b/apps/demo-shop-backend/src/coupon.ts\n+ coupon',
       requirementText: 'coupon requirement',
       changedPaths: ['apps/demo-shop-backend/src/coupon.ts'],
-      rawInput: { diffPath: 'diff', contractPath: 'ai-test.yaml', mode: 'dry-run', outDir: 'reports' },
+      rawInput: { diffPath: 'diff', contractPath: 'ai-test.yaml', mode: 'dry-run', browserMock: 'deny', outDir: 'reports' },
     },
     contract: minimalContract(),
     changeAnalysis: {
@@ -79,7 +79,7 @@ test('planTestMatrixWithLlm accepts executable native commands planned by LLM', 
     context: {
       diffText: 'diff --git a/src/gateway/aidev_gateway/services.py b/src/gateway/aidev_gateway/services.py\n+ bkaisec',
       changedPaths: ['src/gateway/aidev_gateway/services.py', 'src/gateway/tests/test_services.py'],
-      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'dry-run', outDir: 'reports' },
+      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'dry-run', browserMock: 'deny', outDir: 'reports' },
       source: { type: 'gitlab-mr', url: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', title: 'BKSecAI' },
     },
     contract: minimalContract(),
@@ -121,7 +121,7 @@ test('planTestMatrixWithLlm fills conservative defaults for partial LLM candidat
     context: {
       diffText: 'diff --git a/src/gateway/aidev_gateway/services.py b/src/gateway/aidev_gateway/services.py\n+ auth',
       changedPaths: ['src/gateway/aidev_gateway/services.py'],
-      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'dry-run', outDir: 'reports' },
+      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'dry-run', browserMock: 'deny', outDir: 'reports' },
       source: { type: 'gitlab-mr', url: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', title: 'BKSecAI' },
     },
     contract: minimalContract(),
@@ -150,7 +150,7 @@ test('planTestMatrixWithLlm uses generic static checks for non-demo pull request
     context: {
       diffText: 'diff --git a/pkg/query/service.go b/pkg/query/service.go\n+ improve alert query condition',
       changedPaths: ['pkg/query/service.go'],
-      rawInput: { prUrl: 'https://github.com/TencentBlueKing/bkmonitor-datalink/pull/1', contractPath: 'ai-test.yaml', mode: 'dry-run', outDir: 'reports' },
+      rawInput: { prUrl: 'https://github.com/TencentBlueKing/bkmonitor-datalink/pull/1', contractPath: 'ai-test.yaml', mode: 'dry-run', browserMock: 'deny', outDir: 'reports' },
       source: { type: 'github-pr', url: 'https://github.com/TencentBlueKing/bkmonitor-datalink/pull/1', title: 'Improve query' },
     },
     contract: minimalContract(),
@@ -186,7 +186,7 @@ test('planTestMatrixWithLlm adds risk-specific fallback items for high-risk gate
         'src/gateway/aidev_gateway/services.py',
         'src/gateway/aidev_gateway/utils.py',
       ],
-      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'execute', outDir: 'reports' },
+      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'execute', browserMock: 'deny', outDir: 'reports' },
       source: { type: 'gitlab-mr', url: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', title: 'BKSecAI' },
     },
     contract: minimalContract(),
@@ -225,7 +225,7 @@ test('planTestMatrixWithLlm keeps fallback matrix when required LLM returns inva
     context: {
       diffText: 'diff --git a/src/gateway/aidev_gateway/services.py b/src/gateway/aidev_gateway/services.py\n+ authorization\n+ bkaisec_upstream_enabled',
       changedPaths: ['src/gateway/aidev_gateway/services.py'],
-      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'execute', outDir: 'reports' },
+      rawInput: { prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'execute', browserMock: 'deny', outDir: 'reports' },
       source: { type: 'gitlab-mr', url: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505', title: 'BKSecAI' },
     },
     contract: minimalContract(),
