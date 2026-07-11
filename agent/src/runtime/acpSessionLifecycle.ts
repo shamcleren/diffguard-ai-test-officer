@@ -1,5 +1,15 @@
 import * as acp from '@agentclientprotocol/sdk';
 
+export class AcpSessionRpcTimeoutError extends Error {
+  constructor(
+    readonly operation: string,
+    readonly timeoutMs: number,
+  ) {
+    super(`${operation} timed out after ${timeoutMs}ms`);
+    this.name = 'AcpSessionRpcTimeoutError';
+  }
+}
+
 export async function closeAcpSession(
   agent: acp.ClientContext,
   sessionId: string,
@@ -9,7 +19,7 @@ export async function closeAcpSession(
   try {
     await settleWithin(agent.request(acp.methods.agent.session.close, { sessionId }, {
       cancellationSignal: controller.signal,
-    }), timeoutMs, () => controller.abort(new Error('session close deadline exceeded')));
+    }), timeoutMs, `ACP session close ${sessionId}`, () => controller.abort(new Error('session close deadline exceeded')));
     return undefined;
   } catch (error) {
     return error;
@@ -22,26 +32,31 @@ export async function cancelAcpSession(
   timeoutMs: number,
 ): Promise<unknown | undefined> {
   try {
-    await settleWithin(agent.notify(acp.methods.agent.session.cancel, { sessionId }), timeoutMs);
+    await settleWithin(
+      agent.notify(acp.methods.agent.session.cancel, { sessionId }),
+      timeoutMs,
+      `ACP session cancel ${sessionId}`,
+    );
     return undefined;
   } catch (error) {
     return error;
   }
 }
 
-async function settleWithin(
+export async function settleWithin(
   operation: Promise<unknown>,
   timeoutMs: number,
+  operationName: string,
   onTimeout?: () => void,
 ): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   try {
     await Promise.race([
       operation,
-      new Promise<void>((resolveBound) => {
+      new Promise<never>((_, rejectTimeout) => {
         timer = setTimeout(() => {
           onTimeout?.();
-          resolveBound();
+          rejectTimeout(new AcpSessionRpcTimeoutError(operationName, timeoutMs));
         }, timeoutMs);
       }),
     ]);

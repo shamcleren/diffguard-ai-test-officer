@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path';
+import { createHash } from 'node:crypto';
 import { Readable, Writable } from 'node:stream';
 import { writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -112,6 +113,16 @@ const app = acp
       throw new Error(`api_key=details-key password=details-password source=/private/${'x'.repeat(5_000)} token=${secret}`);
     }
 
+    if (mode === '--handler-env-secret') {
+      const secret = process.env.CODEBUDDY_API_TOKEN ?? 'missing-codebuddy-secret';
+      const digest = createHash('sha256').update(secret).digest('hex');
+      if (process.env.FAKE_ACP_EXPECTED_DIGEST && digest !== process.env.FAKE_ACP_EXPECTED_DIGEST) {
+        throw new Error('unexpected CODEBUDDY_API_TOKEN');
+      }
+      process.stderr.write(`${secret}\n`);
+      throw new Error(secret);
+    }
+
     if (mode === '--excessive-output') {
       for (let index = 0; index < 10; index += 1) {
         await client.notify(acp.methods.client.session.update, {
@@ -120,6 +131,18 @@ const app = acp
         });
       }
       return { stopReason: 'end_turn' };
+    }
+
+    if (mode === '--event-flood') {
+      for (let index = 0; index < 200; index += 1) {
+        await client.notify(acp.methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: `flood-${index}-${'x'.repeat(128)}` },
+          },
+        });
+      }
     }
 
     const toolCalls = ['fake-tool-1', 'fake-tool-2'];
@@ -168,7 +191,7 @@ const app = acp
     if (mode !== '--cancel-ignored') sessions.get(params.sessionId)?.cancel?.();
   })
   .onRequest(acp.methods.agent.session.close, async ({ params }) => {
-    if (mode === '--handler-error-close-hang') await new Promise(() => undefined);
+    if (mode === '--handler-error-close-hang' || mode === '--close-hang') await new Promise(() => undefined);
     if (mode === '--close-error') throw new Error('FAKE_CLOSE_ERROR');
     closeCount += 1;
     sessions.delete(params.sessionId);

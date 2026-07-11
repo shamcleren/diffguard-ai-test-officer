@@ -1,5 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
+export const POSIX_PROCESS_GROUP_REQUIRED = 'CodeBuddy ACP stdio runtime currently requires POSIX process-group support';
+
 export interface OwnedProcessOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
@@ -10,9 +12,10 @@ export function spawnOwnedProcessTree(
   args: string[],
   options: OwnedProcessOptions,
 ): ChildProcessWithoutNullStreams {
+  assertPosixProcessGroupSupport();
   return spawn(command, args, {
     ...options,
-    detached: process.platform !== 'win32',
+    detached: true,
     shell: false,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -22,6 +25,7 @@ export async function terminateOwnedProcessTree(
   child: ChildProcessWithoutNullStreams,
   graceMs: number,
 ): Promise<void> {
+  assertPosixProcessGroupSupport();
   if (!Number.isSafeInteger(graceMs) || graceMs <= 0) throw new Error('Process-tree graceMs must be positive.');
   const pid = child.pid;
   if (!pid) {
@@ -29,26 +33,15 @@ export async function terminateOwnedProcessTree(
     throw new Error('Owned process has no PID and has not closed.');
   }
 
-  if (process.platform === 'win32') {
-    await taskkillTree(pid);
-  } else {
-    signalProcessGroup(pid, 'SIGTERM', isClosed(child));
-    if (!await waitForTreeExit(child, pid, graceMs)) signalProcessGroup(pid, 'SIGKILL', isClosed(child));
-  }
+  signalProcessGroup(pid, 'SIGTERM', isClosed(child));
+  if (!await waitForTreeExit(child, pid, graceMs)) signalProcessGroup(pid, 'SIGKILL', isClosed(child));
   if (!await waitForTreeExit(child, pid, graceMs)) {
     throw new Error(`Owned process tree ${pid} did not terminate within ${graceMs * 2}ms.`);
   }
 }
 
-async function taskkillTree(pid: number): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
-      shell: false,
-      stdio: 'ignore',
-    });
-    killer.once('error', reject);
-    killer.once('close', (code) => code === 0 ? resolve() : reject(new Error(`taskkill exited with code ${code}.`)));
-  });
+export function assertPosixProcessGroupSupport(platform: NodeJS.Platform = process.platform): void {
+  if (platform === 'win32') throw new Error(POSIX_PROCESS_GROUP_REQUIRED);
 }
 
 function signalProcessGroup(pid: number, signal: NodeJS.Signals, childClosed: boolean): void {
@@ -83,7 +76,7 @@ async function waitForTreeExit(
 
 function isProcessTreeAlive(pid: number, childClosed: boolean): boolean {
   try {
-    process.kill(process.platform === 'win32' ? pid : -pid, 0);
+    process.kill(-pid, 0);
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -53,8 +54,25 @@ test('connect and dispose are idempotent', async () => {
   await Promise.all([runtime.dispose(), runtime.dispose()]);
 });
 
-test('rejects non-positive structured output and ACP line limits', () => {
-  for (const limits of [{ maxStructuredOutputBytes: 0 }, { maxAcpLineBytes: 0 }]) {
+test('fails fast on win32 before spawning the ACP child', () => {
+  assert.throws(
+    () => new CodeBuddyAcpRuntime({
+      command: '/definitely/not/a/real/codebuddy',
+      args: [],
+      cwd: process.cwd(),
+      timeoutMs: 1_000,
+    }, 'win32'),
+    /CodeBuddy ACP stdio runtime currently requires POSIX process-group support/,
+  );
+});
+
+test('rejects non-positive output, line, and event limits', () => {
+  for (const limits of [
+    { maxStructuredOutputBytes: 0 },
+    { maxAcpLineBytes: 0 },
+    { maxEventCount: 0 },
+    { maxEventBytes: 0 },
+  ]) {
     assert.throws(() => createRuntime([], 1_000, {}, limits), /must be a positive safe integer/i);
   }
 });
@@ -359,6 +377,52 @@ test('sanitizes and bounds secrets from stderr and ACP request errors', async ()
   }
 });
 
+test('redacts a secret inherited only from process.env', async () => {
+  const name = 'CODEBUDDY_API_TOKEN';
+  const inheritedSecret = 'inherited-only-acp-secret-9f71';
+  const previous = process.env[name];
+  process.env[name] = inheritedSecret;
+  const runtime = createRuntime(['--handler-env-secret'], 1_000, {
+    FAKE_ACP_EXPECTED_DIGEST: digest(inheritedSecret),
+  });
+  try {
+    await assert.rejects(generate(runtime, 'inherited-secret'), (error: unknown) => {
+      assert(error instanceof CodeBuddyAcpRuntimeError);
+      assertPublicDiagnosticsExclude(error, inheritedSecret);
+      assert.doesNotMatch(error.message, /unexpected CODEBUDDY_API_TOKEN/);
+      return true;
+    });
+  } finally {
+    await runtime.dispose();
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  }
+});
+
+test('config.env overrides and redacts an inherited secret', async () => {
+  const name = 'CODEBUDDY_API_TOKEN';
+  const inheritedSecret = 'superseded-inherited-acp-secret';
+  const overrideSecret = 'effective-override-acp-secret';
+  const previous = process.env[name];
+  process.env[name] = inheritedSecret;
+  const runtime = createRuntime(['--handler-env-secret'], 1_000, {
+    CODEBUDDY_API_TOKEN: overrideSecret,
+    FAKE_ACP_EXPECTED_DIGEST: digest(overrideSecret),
+  });
+  try {
+    await assert.rejects(generate(runtime, 'override-secret'), (error: unknown) => {
+      assert(error instanceof CodeBuddyAcpRuntimeError);
+      assertPublicDiagnosticsExclude(error, inheritedSecret, overrideSecret);
+      assert.doesNotMatch(error.message, /unexpected CODEBUDDY_API_TOKEN/);
+      return true;
+    });
+  } finally {
+    await runtime.dispose();
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  }
+});
+
 test('closes each negotiated ACP session across two structured turns', async (context) => {
   const directory = await createTempDirectory(context);
   const closeCountFile = join(directory, 'close.count');
@@ -383,11 +447,60 @@ test('session close failure is audited without masking a successful turn', async
   }
 });
 
+test('hung session close is explicitly timed out without masking success', async (context) => {
+  const directory = await createTempDirectory(context);
+  const pidFile = join(directory, 'fake.pid');
+  const runtime = createRuntime(['--close-hang'], 1_000, { FAKE_ACP_PID_FILE: pidFile });
+  const startedAt = Date.now();
+  try {
+    const result = await generate(runtime, 'close-hang');
+    assert.deepEqual(result.value, { ok: true });
+    assert(Date.now() - startedAt < 500, 'hung close exceeded its RPC bound');
+    assert(result.events.some((event) => event.type === 'warning'
+      && /session close failed.*fake-session.*timed out after 100ms/i.test(event.message)));
+  } finally {
+    await runtime.dispose();
+  }
+  const pid = Number(await readFile(pidFile, 'utf8'));
+  await waitForProcessExit(pid);
+  assert.equal(isProcessRunning(pid), false);
+});
+
+test('event flood is bounded with one warning while preserving permission outcomes', async (context) => {
+  const directory = await createTempDirectory(context);
+  const pidFile = join(directory, 'fake.pid');
+  const maxEventCount = 8;
+  const maxEventBytes = 1_200;
+  const runtime = createRuntime(['--event-flood'], 1_000, { FAKE_ACP_PID_FILE: pidFile }, {
+    maxEventCount,
+    maxEventBytes,
+  });
+  try {
+    const result = await generate(runtime, 'event-flood');
+    assert.deepEqual(result.value, { ok: true });
+    assert(result.events.length <= maxEventCount);
+    assert(eventBytes(result.events) <= maxEventBytes);
+    assert.equal(result.events.filter((event) => event.type === 'warning'
+      && /events truncated/i.test(event.message)).length, 1);
+    assert(result.events.some((event) => event.type === 'permission' && event.outcome === 'denied'));
+  } finally {
+    await runtime.dispose();
+  }
+  const pid = Number(await readFile(pidFile, 'utf8'));
+  await waitForProcessExit(pid);
+  assert.equal(isProcessRunning(pid), false);
+});
+
 function createRuntime(
   args: string[] = [],
   timeoutMs = 2_000,
   env?: Record<string, string>,
-  limits?: { maxStructuredOutputBytes?: number; maxAcpLineBytes?: number },
+  limits?: {
+    maxStructuredOutputBytes?: number;
+    maxAcpLineBytes?: number;
+    maxEventCount?: number;
+    maxEventBytes?: number;
+  },
 ): CodeBuddyAcpRuntime {
   return new CodeBuddyAcpRuntime({
     command: process.execPath,
@@ -406,6 +519,25 @@ function generate(runtime: CodeBuddyAcpRuntime, task: string) {
     userPrompt: 'Return the result.',
     schema: responseSchema,
   });
+}
+
+function assertPublicDiagnosticsExclude(error: CodeBuddyAcpRuntimeError, ...secrets: string[]): void {
+  const diagnostics = [
+    error.message,
+    error.cause instanceof Error ? error.cause.message : '',
+    ...error.events.flatMap((event) => event.type === 'error' || event.type === 'warning' ? [event.message] : []),
+  ];
+  for (const secret of secrets) {
+    for (const diagnostic of diagnostics) assert.doesNotMatch(diagnostic, new RegExp(secret));
+  }
+}
+
+function digest(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function eventBytes(events: readonly unknown[]): number {
+  return Buffer.byteLength(JSON.stringify(events), 'utf8');
 }
 
 async function createTempDirectory(context: TestContext): Promise<string> {

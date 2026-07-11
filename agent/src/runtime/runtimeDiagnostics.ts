@@ -1,5 +1,6 @@
 import * as acp from '@agentclientprotocol/sdk';
 import type { AgentEvent } from './agentRuntime.js';
+import { BoundedAgentEvents } from './boundedEvents.js';
 import { createDiagnosticSanitizer } from './diagnosticSanitizer.js';
 
 export class CodeBuddyAcpRuntimeError extends Error {
@@ -28,7 +29,7 @@ export class RuntimeDiagnostics {
     return this.sanitizer.sanitize(value);
   }
 
-  failure(scope: string, cause: unknown, events: AgentEvent[]): CodeBuddyAcpRuntimeError {
+  failure(scope: string, cause: unknown, events: BoundedAgentEvents): CodeBuddyAcpRuntimeError {
     const safeCause = this.sanitizer.sanitize(rawErrorMessage(cause));
     const rawStderr = this.stderrTail();
     const safeStderr = rawStderr ? this.stderrSanitizer.sanitizeTail(rawStderr) : '';
@@ -36,7 +37,7 @@ export class RuntimeDiagnostics {
       `${this.sanitizer.sanitize(scope)}: ${safeCause}${safeStderr ? `. stderr: ${safeStderr}` : ''}`,
     );
     events.push({ type: 'error', message, at: new Date().toISOString() });
-    return new CodeBuddyAcpRuntimeError(message, events, { cause: new Error(safeCause) });
+    return new CodeBuddyAcpRuntimeError(message, events.snapshot(), { cause: new Error(safeCause) });
   }
 }
 

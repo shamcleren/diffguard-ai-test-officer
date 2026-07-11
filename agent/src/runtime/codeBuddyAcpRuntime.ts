@@ -1,4 +1,3 @@
-import { resolve } from 'node:path';
 import { Writable } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
 import type { z } from 'zod';
@@ -12,37 +11,27 @@ import type {
   StructuredTurnInput,
   StructuredTurnResult,
 } from './agentRuntime.js';
-import { assertPositiveSafeInteger, BoundedTextAccumulator, OutputLimitError } from './boundedStreams.js';
+import { BoundedAgentEvents, type AgentEventSink } from './boundedEvents.js';
+import { BoundedTextAccumulator, OutputLimitError } from './boundedStreams.js';
+import { assertPosixProcessGroupSupport } from './childProcessTree.js';
+import {
+  normalizeCodeBuddyAcpConfig,
+  type CodeBuddyAcpRuntimeConfig,
+  type NormalizedCodeBuddyAcpConfig,
+} from './codeBuddyAcpConfig.js';
 import { OperationControl } from './operationControl.js';
 import { CodeBuddyAcpRuntimeError, RuntimeDiagnostics, rawErrorMessage } from './runtimeDiagnostics.js';
 
 export { CodeBuddyAcpRuntimeError } from './runtimeDiagnostics.js';
+export type { CodeBuddyAcpRuntimeConfig } from './codeBuddyAcpConfig.js';
 
-const DEFAULT_MAX_STRUCTURED_OUTPUT_BYTES = 1024 * 1024;
-const DEFAULT_MAX_ACP_LINE_BYTES = 1024 * 1024;
 const PROCESS_STOP_GRACE_MS = 300;
 const COOPERATIVE_CANCEL_GRACE_MS = 75;
 const BOUNDED_RPC_MS = 100;
 
-export interface CodeBuddyAcpRuntimeConfig {
-  command: string;
-  args: string[];
-  cwd: string;
-  timeoutMs: number;
-  env?: Record<string, string | undefined>;
-  maxStructuredOutputBytes?: number;
-  maxAcpLineBytes?: number;
-}
-
-interface NormalizedConfig extends CodeBuddyAcpRuntimeConfig {
-  cwd: string;
-  maxStructuredOutputBytes: number;
-  maxAcpLineBytes: number;
-}
-
 interface ActiveTurn {
   task: string;
-  events: AgentEvent[];
+  events: BoundedAgentEvents;
   abortController: AbortController;
   control: OperationControl;
   output: BoundedTextAccumulator;
@@ -57,10 +46,15 @@ interface CompletedTurn<T> {
   sessionId: string;
 }
 
+/**
+ * CodeBuddy's ACP stdio runtime owns a detached POSIX process group so every
+ * descendant can be terminated deterministically. Windows is unsupported
+ * until the runtime owns descendants with Job Objects.
+ */
 export class CodeBuddyAcpRuntime implements AgentRuntime {
   readonly kind = 'codebuddy-acp' as const;
 
-  private readonly config: NormalizedConfig;
+  private readonly config: NormalizedCodeBuddyAcpConfig;
   private readonly diagnostics: RuntimeDiagnostics;
   private childProcess?: AcpChildProcess;
   private connection?: acp.ClientConnection;
@@ -73,21 +67,10 @@ export class CodeBuddyAcpRuntime implements AgentRuntime {
   private terminal = false;
   private disposing = false;
 
-  constructor(config: CodeBuddyAcpRuntimeConfig) {
-    assertPositiveSafeInteger(config.timeoutMs, 'CodeBuddy ACP timeoutMs');
-    const maxStructuredOutputBytes = config.maxStructuredOutputBytes ?? DEFAULT_MAX_STRUCTURED_OUTPUT_BYTES;
-    const maxAcpLineBytes = config.maxAcpLineBytes ?? DEFAULT_MAX_ACP_LINE_BYTES;
-    assertPositiveSafeInteger(maxStructuredOutputBytes, 'CodeBuddy ACP maxStructuredOutputBytes');
-    assertPositiveSafeInteger(maxAcpLineBytes, 'CodeBuddy ACP maxAcpLineBytes');
-    this.config = {
-      ...config,
-      args: [...config.args],
-      cwd: resolve(config.cwd),
-      env: config.env ? { ...config.env } : undefined,
-      maxStructuredOutputBytes,
-      maxAcpLineBytes,
-    };
-    this.diagnostics = new RuntimeDiagnostics(config.env ?? {}, () => this.childProcess?.rawStderrTail ?? '');
+  constructor(config: CodeBuddyAcpRuntimeConfig, platform: NodeJS.Platform = process.platform) {
+    assertPosixProcessGroupSupport(platform);
+    this.config = normalizeCodeBuddyAcpConfig(config);
+    this.diagnostics = new RuntimeDiagnostics(this.config.effectiveEnv, () => this.childProcess?.rawStderrTail ?? '');
   }
 
   connect(): Promise<AgentCapabilities> {
@@ -112,7 +95,7 @@ export class CodeBuddyAcpRuntime implements AgentRuntime {
       const completed = await turn.control.race(this.runTurn(input, turn));
       await turn.control.race(this.closeSessionSafely(turn));
       if (turn.control.error) throw turn.control.error;
-      return { ...completed, events: [...turn.events] };
+      return { ...completed, events: turn.events.snapshot() };
     } catch (error) {
       throw await this.finishFailedTurn(turn, error);
     } finally {
@@ -149,7 +132,7 @@ export class CodeBuddyAcpRuntime implements AgentRuntime {
   private createTurn(task: string, timeoutError: Error): ActiveTurn {
     return {
       task,
-      events: [],
+      events: this.createEventLog(),
       abortController: new AbortController(),
       control: new OperationControl(this.config.timeoutMs, timeoutError),
       output: new BoundedTextAccumulator(this.config.maxStructuredOutputBytes),
@@ -178,7 +161,7 @@ export class CodeBuddyAcpRuntime implements AgentRuntime {
       command: this.config.command,
       args: this.config.args,
       cwd: this.config.cwd,
-      env: { ...process.env, ...this.config.env },
+      env: this.config.effectiveEnv,
       maxLineBytes: this.config.maxAcpLineBytes,
     });
     const client = acp
@@ -305,7 +288,7 @@ export class CodeBuddyAcpRuntime implements AgentRuntime {
     return { outcome: { outcome: 'selected', optionId: reject.optionId } };
   }
 
-  private recordStopUsage(response: acp.PromptResponse, events: AgentEvent[]): void {
+  private recordStopUsage(response: acp.PromptResponse, events: AgentEventSink): void {
     if (!response.usage) return;
     events.push({
       type: 'usage',
@@ -377,12 +360,16 @@ export class CodeBuddyAcpRuntime implements AgentRuntime {
   }
 
   private connectionError(cause: unknown) {
-    const events: AgentEvent[] = [];
+    const events = this.createEventLog();
     return this.diagnostics.failure('CodeBuddy ACP connection failed', cause, events);
   }
 
   private turnError(turn: ActiveTurn, cause: unknown) {
     return this.diagnostics.failure(`CodeBuddy ACP task "${turn.task}" failed`, cause, turn.events);
+  }
+
+  private createEventLog(): BoundedAgentEvents {
+    return new BoundedAgentEvents(this.config.maxEventCount, this.config.maxEventBytes);
   }
 }
 

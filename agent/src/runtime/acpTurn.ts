@@ -1,6 +1,7 @@
 import type * as acp from '@agentclientprotocol/sdk';
 import type { z } from 'zod';
-import type { AgentEvent, StructuredTurnInput } from './agentRuntime.js';
+import type { StructuredTurnInput } from './agentRuntime.js';
+import type { AgentEventSink } from './boundedEvents.js';
 import { BoundedTextAccumulator } from './boundedStreams.js';
 
 export function composeStructuredPrompt(input: StructuredTurnInput<z.ZodTypeAny>): string {
@@ -14,7 +15,7 @@ export function composeStructuredPrompt(input: StructuredTurnInput<z.ZodTypeAny>
 
 export function recordSessionUpdate(
   update: acp.SessionUpdate,
-  events: AgentEvent[],
+  events: AgentEventSink,
   output: BoundedTextAccumulator,
 ): void {
   const at = new Date().toISOString();
