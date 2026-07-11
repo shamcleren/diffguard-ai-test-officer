@@ -55,16 +55,16 @@ export class OpenAiRuntime implements AgentRuntime {
     }
 
     let value: z.infer<T>;
+    let rawText: string;
     try {
       value = input.schema.parse(generated);
+      const serialized = JSON.stringify(value);
+      if (serialized === undefined) throw new Error('structured result could not be serialized');
+      rawText = serialized;
     } catch (error) {
       throw this.failure(input.task, error);
     }
 
-    const rawText = JSON.stringify(value);
-    if (rawText === undefined) {
-      throw this.failure(input.task, new Error('structured result could not be serialized'));
-    }
     return {
       value,
       rawText,
@@ -79,6 +79,7 @@ export class OpenAiRuntime implements AgentRuntime {
   /** The current JsonLlmClient contract has no abort handle, so this cannot abort an in-flight HTTP request. */
   async cancel(_reason: string): Promise<void> {}
 
+  /** Idempotent no-op because JsonLlmClient owns no persistent resources or lifecycle hook. */
   async dispose(): Promise<void> {}
 
   private failure(task: string, error: unknown): OpenAiRuntimeError {

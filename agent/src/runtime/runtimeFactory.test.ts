@@ -116,6 +116,35 @@ test('OpenAiRuntime enforces the requested schema for injected clients', async (
   );
 });
 
+test('OpenAiRuntime normalizes non-JSON-serializable parsed values as sanitized task errors', async () => {
+  const apiKey = 'sk-serialization-secret';
+  const privateBody = 'private serialization response body';
+  const nonSerializableSchema = z.object({
+    marker: z.string(),
+    count: z.string(),
+  }).transform(({ marker, count }) => ({ marker, count: BigInt(count) }));
+  const runtime = new OpenAiRuntime(jsonClient(async () => ({
+    marker: `${apiKey} ${privateBody}`,
+    count: '3',
+  })), { diagnosticEnv: { LLM_API_KEY: apiKey } });
+
+  await assert.rejects(
+    () => runtime.generateStructured({
+      task: 'serialization-check',
+      systemPrompt: 'system',
+      userPrompt: 'user',
+      schema: nonSerializableSchema,
+    }),
+    (error) => {
+      assert.ok(error instanceof OpenAiRuntimeError);
+      assert.match(error.message, /serialization-check/);
+      assert.doesNotMatch(error.message, /sk-serialization-secret/);
+      assert.doesNotMatch(error.message, /private serialization response body/);
+      return true;
+    },
+  );
+});
+
 test('OpenAiRuntime sanitizes bounded task-specific API rejection errors', async () => {
   const apiKey = 'sk-sensitive-value';
   const responseBody = 'private-response-body-'.repeat(300);
