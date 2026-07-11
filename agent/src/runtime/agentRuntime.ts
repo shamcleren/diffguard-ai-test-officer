@@ -39,6 +39,7 @@ export interface StructuredTurnResult<T> {
 
 export interface AgentRuntime {
   readonly kind: AgentRuntimeKind;
+  readonly required: boolean;
   connect(): Promise<AgentCapabilities>;
   generateStructured<T extends z.ZodTypeAny>(
     input: StructuredTurnInput<T>,

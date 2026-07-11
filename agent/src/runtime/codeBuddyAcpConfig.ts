@@ -13,6 +13,7 @@ export interface CodeBuddyAcpRuntimeConfig {
   args: string[];
   cwd: string;
   timeoutMs: number;
+  required?: boolean;
   env?: Record<string, string | undefined>;
   maxStructuredOutputBytes?: number;
   maxAcpLineBytes?: number;

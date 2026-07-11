@@ -20,6 +20,7 @@ export interface GenerateJsonInput<TSchema extends z.ZodTypeAny> {
   schema: TSchema;
   temperature?: number;
   maxTokens?: number;
+  signal?: AbortSignal;
 }
 
 export interface JsonLlmClient {

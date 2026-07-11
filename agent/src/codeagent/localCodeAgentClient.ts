@@ -15,37 +15,61 @@ export class LocalCodeAgentJsonClient implements JsonLlmClient {
     if (!this.config.enabled) return undefined;
     if (!this.config.command) throw new Error('CODEAGENT_COMMAND is required when LLM_PROVIDER=codeagent.');
 
-    const stdout = await runCommand(this.config.command, JSON.stringify({
-      task: input.task,
-      systemPrompt: input.systemPrompt,
-      userPrompt: input.userPrompt,
-    }), this.config.timeoutMs);
+    let stdout: string;
+    try {
+      stdout = await runCommand(this.config.command, JSON.stringify({
+        task: input.task,
+        systemPrompt: input.systemPrompt,
+        userPrompt: input.userPrompt,
+      }), this.config.timeoutMs, input.signal);
+    } catch (error) {
+      if (input.signal?.aborted) throw new Error(`Local codeagent request aborted for ${input.task}.`);
+      throw error;
+    }
 
     return input.schema.parse(JSON.parse(stdout));
   }
 }
 
-function runCommand(command: string, stdin: string, timeoutMs: number): Promise<string> {
+function runCommand(command: string, stdin: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {
   const [bin, ...args] = command.split(/\s+/).filter(Boolean);
   if (!bin) return Promise.reject(new Error('CODEAGENT_COMMAND is empty.'));
+  if (signal?.aborted) return Promise.reject(new Error('Local codeagent aborted.'));
 
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const rejectOnce = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onAbort = () => {
+      child.kill('SIGTERM');
+      rejectOnce(new Error('Local codeagent aborted.'));
+    };
     const timer = setTimeout(() => {
       child.kill('SIGTERM');
-      reject(new Error(`Local codeagent timed out after ${timeoutMs}ms.`));
+      rejectOnce(new Error(`Local codeagent timed out after ${timeoutMs}ms.`));
     }, timeoutMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
 
     child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
     child.on('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
+      rejectOnce(error);
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (code === 0) {
         resolve(Buffer.concat(stdout).toString('utf-8').trim());
         return;

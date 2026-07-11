@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { z } from 'zod';
+import { OpenAiRuntime } from '../runtime/openAiRuntime.js';
 import { OpenAICompatibleJsonClient } from './openAiCompatibleClient.js';
 
 test('OpenAICompatibleJsonClient posts chat completions and validates JSON content', async () => {
@@ -69,4 +70,79 @@ test('OpenAICompatibleJsonClient wraps transport failures with task name', async
     }),
     /LLM request failed for change-analysis: timeout/,
   );
+});
+
+test('OpenAICompatibleJsonClient owns schema parsing when adapted to OpenAiRuntime', async () => {
+  let preprocessRuns = 0;
+  let transformRuns = 0;
+  const schema = z.object({
+    count: z.preprocess((value) => {
+      preprocessRuns += 1;
+      return value;
+    }, z.coerce.number()),
+    label: z.string().default('default-label'),
+  }).transform((value) => {
+    transformRuns += 1;
+    return { ...value, transformed: true as const };
+  });
+  const client = new OpenAICompatibleJsonClient({
+    provider: 'deepseek',
+    enabled: true,
+    baseUrl: 'https://api.deepseek.com/',
+    apiKey: 'sk-test',
+    model: 'deepseek-v4-pro',
+    timeoutMs: 1_000,
+    required: false,
+  }, async () => new Response(JSON.stringify({
+    choices: [{ message: { content: '{"count":"7"}' } }],
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+  const runtime = new OpenAiRuntime(client, { required: false, timeoutMs: 1_000 });
+
+  const result = await runtime.generateStructured({
+    task: 'transform-once',
+    systemPrompt: 'Return JSON.',
+    userPrompt: 'Transform.',
+    schema,
+  });
+
+  assert.deepEqual(result.value, { count: 7, label: 'default-label', transformed: true });
+  assert.equal(preprocessRuns, 1);
+  assert.equal(transformRuns, 1);
+});
+
+test('OpenAICompatibleJsonClient combines and clearly classifies an external abort', async () => {
+  const apiKey = 'sk-abort-secret';
+  let fetchSignal: AbortSignal | undefined;
+  const client = new OpenAICompatibleJsonClient({
+    provider: 'deepseek',
+    enabled: true,
+    baseUrl: 'https://api.deepseek.com/',
+    apiKey,
+    model: 'deepseek-v4-pro',
+    timeoutMs: 30,
+    required: false,
+  }, async (_url, init) => {
+    fetchSignal = init?.signal ?? undefined;
+    return new Promise<Response>((_resolve, reject) => {
+      fetchSignal?.addEventListener('abort', () => reject(fetchSignal?.reason), { once: true });
+    });
+  });
+  const controller = new AbortController();
+  const request = client.generateJson({
+    task: 'abort-test',
+    systemPrompt: 'system',
+    userPrompt: 'user',
+    schema: z.object({ summary: z.string() }),
+    signal: controller.signal,
+  });
+
+  controller.abort(new Error(`Authorization: Bearer ${apiKey}`));
+
+  await assert.rejects(request, (error) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, 'LLM request aborted for abort-test.');
+    assert.doesNotMatch(error.message, /sk-abort-secret/);
+    return true;
+  });
+  assert.equal(fetchSignal?.aborted, true);
 });

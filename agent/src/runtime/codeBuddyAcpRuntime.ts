@@ -53,6 +53,7 @@ interface CompletedTurn<T> {
  */
 export class CodeBuddyAcpRuntime implements AgentRuntime {
   readonly kind = 'codebuddy-acp' as const;
+  readonly required: boolean;
 
   private readonly config: NormalizedCodeBuddyAcpConfig;
   private readonly diagnostics: RuntimeDiagnostics;
@@ -70,6 +71,7 @@ export class CodeBuddyAcpRuntime implements AgentRuntime {
   constructor(config: CodeBuddyAcpRuntimeConfig, platform: NodeJS.Platform = process.platform) {
     assertPosixProcessGroupSupport(platform);
     this.config = normalizeCodeBuddyAcpConfig(config);
+    this.required = config.required ?? false;
     this.diagnostics = new RuntimeDiagnostics(this.config.effectiveEnv, () => this.childProcess?.rawStderrTail ?? '');
   }
 

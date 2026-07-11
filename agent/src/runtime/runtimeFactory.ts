@@ -1,6 +1,5 @@
-import type { z } from 'zod';
 import { createJsonLlmClient as createDefaultJsonLlmClient } from '../llm/factory.js';
-import type { GenerateJsonInput, JsonLlmClient, LlmConfig } from '../llm/types.js';
+import type { JsonLlmClient, LlmConfig } from '../llm/types.js';
 import type { AgentRuntime } from './agentRuntime.js';
 import { CodeBuddyAcpRuntime } from './codeBuddyAcpRuntime.js';
 import type { CodeBuddyAcpRuntimeConfig } from './codeBuddyAcpConfig.js';
@@ -18,6 +17,8 @@ export interface AgentRuntimeFactoryInputs {
   llmConfig?: LlmConfig;
   llmClient?: JsonLlmClient;
   env?: Record<string, string | undefined>;
+  diagnosticEnv?: Record<string, string | undefined>;
+  diagnosticSecrets?: string[];
   acpLimits?: AcpLimits;
 }
 
@@ -43,24 +44,40 @@ export function createAgentRuntime(
         args: [...config.codebuddy.args],
         cwd: config.cwd,
         timeoutMs: config.timeoutMs,
+        required: config.required,
         ...(inputs.env ? { env: { ...inputs.env } } : {}),
         ...inputs.acpLimits,
       });
     }
     case 'openai-compatible': {
-      if (!inputs.llmConfig) {
-        throw new Error('OpenAI-compatible runtime requires resolved LLM configuration.');
+      if (inputs.llmConfig?.provider === 'codeagent') {
+        throw new Error('OpenAI-compatible runtime does not support codeagent provider.');
       }
-      const client = inputs.llmClient
-        ?? (dependencies.createJsonLlmClient ?? createDefaultJsonLlmClient)(inputs.llmConfig);
+      const effectiveLlmConfig = inputs.llmConfig
+        ? { ...inputs.llmConfig, required: config.required, timeoutMs: config.timeoutMs }
+        : undefined;
+      let client = inputs.llmClient;
+      if (!client) {
+        if (!effectiveLlmConfig) {
+          throw new Error('OpenAI-compatible runtime requires resolved LLM configuration or an injected JSON LLM client.');
+        }
+        const createClient = dependencies.createJsonLlmClient ?? createDefaultJsonLlmClient;
+        client = createClient(effectiveLlmConfig);
+      }
       if (!client.enabled) {
         throw new Error('OpenAI-compatible runtime requires an enabled JSON LLM client.');
       }
+      const explicitSecrets = Object.fromEntries(
+        (inputs.diagnosticSecrets ?? []).map((secret, index) => [`DIAGNOSTIC_SECRET_${index}`, secret]),
+      );
       return new OpenAiRuntime(client, {
         diagnosticEnv: {
-          ...inputs.env,
-          LLM_API_KEY: inputs.llmConfig.apiKey,
+          ...inputs.diagnosticEnv,
+          ...explicitSecrets,
+          ...(effectiveLlmConfig?.apiKey ? { LLM_API_KEY: effectiveLlmConfig.apiKey } : {}),
         },
+        required: config.required,
+        timeoutMs: config.timeoutMs,
       });
     }
     case 'disabled':
@@ -68,21 +85,6 @@ export function createAgentRuntime(
     default:
       return assertNever(config.mode);
   }
-}
-
-export function asJsonLlmClient(
-  runtime: AgentRuntime,
-  options: { required: boolean },
-): JsonLlmClient {
-  return {
-    enabled: runtime.kind !== 'disabled',
-    required: options.required,
-    async generateJson<TSchema extends z.ZodTypeAny>(
-      input: GenerateJsonInput<TSchema>,
-    ): Promise<z.infer<TSchema> | undefined> {
-      return (await runtime.generateStructured(input)).value;
-    },
-  };
 }
 
 function assertNever(value: never): never {

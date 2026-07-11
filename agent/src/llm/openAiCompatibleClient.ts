@@ -25,6 +25,10 @@ export class OpenAICompatibleJsonClient implements JsonLlmClient {
     }
 
     let response: Response;
+    const timeoutSignal = AbortSignal.timeout(this.config.timeoutMs);
+    const requestSignal = input.signal
+      ? AbortSignal.any([input.signal, timeoutSignal])
+      : timeoutSignal;
     try {
       response = await this.fetchImpl(new URL('/chat/completions', this.config.baseUrl), {
         method: 'POST',
@@ -43,9 +47,10 @@ export class OpenAICompatibleJsonClient implements JsonLlmClient {
           response_format: { type: 'json_object' },
           max_tokens: input.maxTokens ?? 2000,
         }),
-        signal: AbortSignal.timeout(this.config.timeoutMs),
+        signal: requestSignal,
       });
     } catch (error) {
+      if (input.signal?.aborted) throw new Error(`LLM request aborted for ${input.task}.`);
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`LLM request failed for ${input.task}: ${message}`);
     }

@@ -5,14 +5,17 @@ import type {
   StructuredTurnInput,
   StructuredTurnResult,
 } from './agentRuntime.js';
+import { createDiagnosticSanitizer } from './diagnosticSanitizer.js';
 
-const DISABLED_CAPABILITIES: AgentCapabilities = {
+const DISABLED_CAPABILITIES: AgentCapabilities = Object.freeze({
   loadSession: false,
   prompt: false,
-};
+});
+const DIAGNOSTICS = createDiagnosticSanitizer({});
 
 export class DisabledRuntime implements AgentRuntime {
   readonly kind = 'disabled' as const;
+  readonly required = false;
 
   async connect(): Promise<AgentCapabilities> {
     return DISABLED_CAPABILITIES;
@@ -21,7 +24,7 @@ export class DisabledRuntime implements AgentRuntime {
   async generateStructured<T extends z.ZodTypeAny>(
     input: StructuredTurnInput<T>,
   ): Promise<StructuredTurnResult<z.infer<T>>> {
-    throw new Error(`Agent runtime is disabled for task ${input.task}`);
+    throw new Error(DIAGNOSTICS.sanitize(`Agent runtime is disabled for task ${input.task}`));
   }
 
   async cancel(_reason: string): Promise<void> {}
