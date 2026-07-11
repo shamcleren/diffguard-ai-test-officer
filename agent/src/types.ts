@@ -1,3 +1,5 @@
+import type { RuntimeMode } from './runtime/runtimeConfig.js';
+
 export type RiskLevel = 'low' | 'medium' | 'high';
 export type TestLayer = 'api' | 'browser' | 'database' | 'mock' | 'observability' | 'static';
 export type TestStatus = 'passed' | 'failed' | 'skipped' | 'not_run';
@@ -12,6 +14,8 @@ export interface WorkflowInput {
   contractPath: string;
   mode: 'dry-run' | 'execute' | string;
   llmMode?: 'auto' | 'off' | 'required';
+  runtimeMode?: RuntimeMode;
+  browserMock?: 'allow' | 'deny';
   outDir: string;
 }
 
