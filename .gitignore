@@ -18,3 +18,4 @@ reports/*.trace
 .DS_Store
 .idea/
 .serena/
+.superpowers/
