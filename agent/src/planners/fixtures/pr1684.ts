@@ -2,6 +2,7 @@ import type { CollectedContext } from '../../collectors/contextCollector.js';
 import type { RepositoryScan } from '../../scanners/repositoryScanner.js';
 import type { ChangeAnalysis } from '../../types.js';
 import type { TestPlan, TestPlanItem } from '../testPlan.js';
+import type { CheckoutEvidence } from '../genericTestPlanPlanner.js';
 
 const CHANGED_PATHS = [
   'src/frontend/sdk/src/hooks/use-knowledge-http.ts',
@@ -41,9 +42,6 @@ export const PR_1684_CONTEXT: CollectedContext = {
     'diff --git a/src/frontend/website/lib/client/src/http/helper/knowledge.ts b/src/frontend/website/lib/client/src/http/helper/knowledge.ts',
     '+recall_channels: data.recallChannels?.length ? data.recallChannels : ["dense"]',
     '+rrf_weights: data.rrfWeights',
-    '+query_function: next.length >= 2 ? "mixed" : "semantic"',
-    '+queryEndpoint: "/api/proxy/bkaidev/resource/knowledgebase/v1/knowledgebase/query/"',
-    '+routerPath: "/agent-develop/knowledgebase-search"',
     'diff --git a/src/frontend/website/lib/client/src/views/agent-develop/children/knowledgebase-search/components/search-result.vue b/src/frontend/website/lib/client/src/views/agent-develop/children/knowledgebase-search/components/search-result.vue',
     '+name: "检索方式", value: recallChannelsLabel()',
     '+name: "RRF 融合权重", value: formatRrfWeights()',
@@ -63,6 +61,65 @@ export const PR_1684_CONTEXT: CollectedContext = {
     baseRef: 'develop', baseSha: 'cc3b276153f41131a0721476226520f4293f230d',
     headRef: 'dev/1070093903135931166-kb-frontend-bm25', headSha: '7fa9be41159280bbd2d63b3a93dc4d2bbd031df4',
   },
+};
+
+export const PR_1684_CHECKOUT_EVIDENCE: CheckoutEvidence = {
+  revision: '7fa9be41159280bbd2d63b3a93dc4d2bbd031df4',
+  relevantFileClips: [
+    {
+      path: 'src/frontend/website/lib/client/src/router/index.ts',
+      content: `const KnowledgebaseSearch = () => import('../views/agent-develop/children/knowledgebase-search/index.vue');
+{
+  path: 'agent-develop',
+  component: AgentDevelop,
+  redirect: '/agent-develop/agent/list',
+  children: [{
+    path: 'knowledgebase-search',
+    name: 'knowledgebase-search',
+    component: KnowledgebaseSearch,
+  }],
+}`,
+    },
+    {
+      path: 'src/frontend/website/lib/client/src/http/modules/knowledge.ts',
+      content: `const apiPrefix = '/api/proxy/bkaidev/resource/knowledgebase/v1';
+export const queryKnowledge = (data: IKnowledgeQuery) => fetch
+  .post<IKnowledgeQueryResultApi>(\`${'${apiPrefix}'}/knowledgebase/query/\`, transferKnowledgeQueryParam(data), { timeout: 300000 })
+  .then(transferKnowledgeQueryResultApi);`,
+    },
+    {
+      path: 'src/frontend/website/lib/client/src/components/knowledge/search-setting/index.vue',
+      content: `<bk-form-item required label="检索方式" :description="'可多选召回通道，至少选择一个；多选时结果按 RRF 融合'">
+  <section v-for="recallChannel in recallChannelOptions" :key="recallChannel.id" />
+  <span>RRF 融合权重</span>
+  <bk-slider class="settings-query-param-item-slider g-flex-1" :model-value="rrfVectorWeightPercent" />
+  <span>语义检索：{{ rrfVectorWeightPercent }}%</span>
+  <span>BM25 词法：{{ rrfFulltextWeightPercent }}%</span>
+</bk-form-item>
+const recallChannelOptions = [
+  { id: 'dense', disabled: false, name: '语义检索', tips: '使用向量（dense）检索的结果返回' },
+  { id: 'bm25', disabled: false, name: 'BM25 词法检索', tips: '使用 BM25 词法（关键字 / 精确实体）检索的结果返回' },
+];
+const currentRecallChannels = computed(() => props.knowledgeQuerySetting?.recallChannels?.length
+  ? props.knowledgeQuerySetting.recallChannels : ['dense']);`,
+    },
+    {
+      path: 'src/frontend/website/lib/client/src/views/agent-develop/children/knowledgebase-search/index.vue',
+      content: `<bk-input v-model="knowledgeQuery.query" placeholder="请输入检索内容" />
+<bk-button theme="primary" :loading="isQueryLoading" @click="handleTest">
+  测试
+</bk-button>`,
+    },
+    {
+      path: 'src/frontend/website/lib/client/src/views/agent-develop/children/knowledgebase-search/components/search-result.vue',
+      content: `<section v-if="knowledgeQueryResult" class="search-result-main">
+  <ul class="search-params"><li v-for="item in params">{{ item.name }} {{ item.value }}</li></ul>
+</section>
+const RECALL_CHANNEL_LABELS = { dense: '语义检索', bm25: 'BM25 词法检索' };
+const recallChannelsLabel = () => channels.map(channel => RECALL_CHANNEL_LABELS[channel]).join(' + ');
+const params = computed(() => [{ name: '检索方式', value: recallChannelsLabel() }]);`,
+    },
+  ],
 };
 
 export const PR_1684_SCAN: RepositoryScan = {
@@ -105,7 +162,20 @@ export const PR_1684_ANALYSIS: ChangeAnalysis = {
   riskReasons: ['recall_channels, dense, bm25, and RRF semantics span UI state, request payload, and displayed summary.'],
 };
 
-function browserRiskItem(id: string, title: string, oracle: string, steps: Extract<TestPlanItem['action'], { kind: 'browser' }>['steps']): TestPlanItem {
+const querySuccessMock = (): Extract<TestPlanItem['action'], { kind: 'browser' }>['routeMocks'][number] => ({
+  urlPattern: PR_1684_QUERY_ENDPOINT,
+  method: 'POST',
+  status: 200,
+  body: { result: true, code: 0, message: 'ok', data: { documents: [] } },
+});
+
+function browserRiskItem(
+  id: string,
+  title: string,
+  oracle: string,
+  steps: Extract<TestPlanItem['action'], { kind: 'browser' }>['steps'],
+  routeMocks: Extract<TestPlanItem['action'], { kind: 'browser' }>['routeMocks'] = [],
+): TestPlanItem {
   return {
     id, title, comparison: 'head-only',
     risk: { level: 'high', reason: 'PR 1684 changes recall-channel behavior visible to users and requests.' },
@@ -114,7 +184,7 @@ function browserRiskItem(id: string, title: string, oracle: string, steps: Extra
     evidence: ['browser-dom', 'browser-request', 'browser-screenshot'],
     timeoutMs: 60_000,
     action: {
-      kind: 'browser', baseUrl: PR_1684_WEB_BASE_URL, routeMocks: [],
+      kind: 'browser', baseUrl: PR_1684_WEB_BASE_URL, routeMocks,
       steps: [{ op: 'goto', path: '/agent-develop/knowledgebase-search' }, ...steps],
     },
   };
@@ -128,8 +198,6 @@ export const PR_1684_RUNTIME_PLAN: TestPlan = {
       '最后一个召回通道不可取消',
       '至少保留一个通道；最后一个已选通道不可取消，且页面保持可操作状态。',
       [
-        { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
-        { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
         { op: 'click', locator: { by: 'text', value: '语义检索' } },
         { op: 'assertText', locator: { by: 'label', value: '检索方式' }, value: '语义检索' },
       ],
@@ -139,13 +207,11 @@ export const PR_1684_RUNTIME_PLAN: TestPlan = {
       'dense-only、bm25-only 与 mixed 状态可达',
       'dense-only、bm25-only 和 mixed 三种选择状态都可达且保持选择结果。',
       [
+        { op: 'assertText', locator: { by: 'label', value: '检索方式' }, value: '语义检索' },
         { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
         { op: 'assertText', locator: { by: 'label', value: '检索方式' }, value: '语义检索 + BM25 词法检索' },
         { op: 'click', locator: { by: 'text', value: '语义检索' } },
         { op: 'assertText', locator: { by: 'label', value: '检索方式' }, value: 'BM25 词法检索' },
-        { op: 'click', locator: { by: 'text', value: '语义检索' } },
-        { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
-        { op: 'assertText', locator: { by: 'label', value: '检索方式' }, value: '语义检索' },
       ],
     ),
     browserRiskItem(
@@ -153,10 +219,23 @@ export const PR_1684_RUNTIME_PLAN: TestPlan = {
       'recall_channels 请求与 query_function 兼容映射',
       '提交请求包含 recall_channels，并按兼容规则映射 query_function。',
       [
+        { op: 'fill', locator: { by: 'placeholder', value: '请输入检索内容' }, value: 'dense query' },
+        { op: 'click', locator: { by: 'role', value: 'button', name: '测试' } },
+        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/recall_channels', equals: ['dense'] },
+        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/query_function', equals: 'semantic' },
         { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
+        { op: 'click', locator: { by: 'text', value: '语义检索' } },
+        { op: 'fill', locator: { by: 'placeholder', value: '请输入检索内容' }, value: 'bm25 query' },
+        { op: 'click', locator: { by: 'role', value: 'button', name: '测试' } },
+        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/recall_channels', equals: ['bm25'] },
+        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/query_function', equals: 'semantic' },
+        { op: 'click', locator: { by: 'text', value: '语义检索' } },
+        { op: 'fill', locator: { by: 'placeholder', value: '请输入检索内容' }, value: 'mixed query' },
+        { op: 'click', locator: { by: 'role', value: 'button', name: '测试' } },
         { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/recall_channels', equals: ['dense', 'bm25'] },
         { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/query_function', equals: 'mixed' },
       ],
+      [querySuccessMock()],
     ),
     browserRiskItem(
       'RECALL-RRF-WEIGHTS',
@@ -165,12 +244,9 @@ export const PR_1684_RUNTIME_PLAN: TestPlan = {
       [
         { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
         { op: 'assertVisible', locator: { by: 'text', value: 'RRF 融合权重' } },
-        { op: 'fill', locator: { by: 'label', value: 'RRF 融合权重' }, value: '60' },
-        { op: 'assertText', locator: { by: 'text', value: '语义检索：' }, value: '60%' },
-        { op: 'assertText', locator: { by: 'text', value: 'BM25 词法：' }, value: '40%' },
-        { op: 'fill', locator: { by: 'label', value: 'RRF 融合权重' }, value: '35' },
-        { op: 'assertText', locator: { by: 'text', value: '语义检索：' }, value: '35%' },
-        { op: 'assertText', locator: { by: 'text', value: 'BM25 词法：' }, value: '65%' },
+        { op: 'fill', locator: { by: 'css', value: '.settings-query-param-item-slider' }, value: '60' },
+        { op: 'assertText', locator: { by: 'text', value: '语义检索' }, value: '60%' },
+        { op: 'assertText', locator: { by: 'text', value: 'BM25 词法检索' }, value: '40%' },
         { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
         { op: 'assertHidden', locator: { by: 'text', value: 'RRF 融合权重' } },
       ],
@@ -180,9 +256,19 @@ export const PR_1684_RUNTIME_PLAN: TestPlan = {
       '结果摘要匹配所选召回通道',
       '结果摘要准确匹配当前选择的 dense、bm25 或 mixed 通道。',
       [
+        { op: 'fill', locator: { by: 'placeholder', value: '请输入检索内容' }, value: 'dense summary' },
+        { op: 'click', locator: { by: 'role', value: 'button', name: '测试' } },
+        { op: 'assertText', locator: { by: 'css', value: '.search-result-main .search-params' }, value: '语义检索' },
         { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
-        { op: 'assertText', locator: { by: 'label', value: '检索方式' }, value: '语义检索 + BM25 词法检索' },
+        { op: 'fill', locator: { by: 'placeholder', value: '请输入检索内容' }, value: 'mixed summary' },
+        { op: 'click', locator: { by: 'role', value: 'button', name: '测试' } },
+        { op: 'assertText', locator: { by: 'css', value: '.search-result-main .search-params' }, value: '语义检索 + BM25 词法检索' },
+        { op: 'click', locator: { by: 'text', value: '语义检索' } },
+        { op: 'fill', locator: { by: 'placeholder', value: '请输入检索内容' }, value: 'bm25 summary' },
+        { op: 'click', locator: { by: 'role', value: 'button', name: '测试' } },
+        { op: 'assertText', locator: { by: 'css', value: '.search-result-main .search-params' }, value: 'BM25 词法检索' },
       ],
+      [querySuccessMock()],
     ),
   ],
   generatedArtifacts: [],

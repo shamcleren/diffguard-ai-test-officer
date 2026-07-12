@@ -1,5 +1,15 @@
 import { TEST_PLAN_LIMITS } from './testPlan.js';
 
+export const TEST_PLAN_SEMANTIC_CONTRACT = Object.freeze([
+  { code: 'canonical-plain-json', description: 'Input must be lossless canonical plain JSON without accessors, custom prototypes, aliases, cycles, sparse arrays, or non-JSON values.' },
+  { code: 'bounded-utf8-and-graph', description: 'The complete input is bounded by UTF-8 bytes, traversed node count, nesting depth, array length, and key byte limits before parsing.' },
+  { code: 'prototype-sensitive-keys', description: 'Object keys named __proto__, prototype, or constructor are rejected at every nesting level.' },
+  { code: 'json-pointer-prototype-segments', description: 'Decoded RFC6901 segments named __proto__, prototype, or constructor are rejected.' },
+  { code: 'ordered-number-ranges', description: 'Every supplied numeric minimum must be less than or equal to its maximum.' },
+  { code: 'substantive-mock-assertions', description: 'Mock assertions must contain a body oracle, a positive minimum, or an explicit maximum.' },
+  { code: 'aggregate-artifact-utf8-bytes', description: 'Generated artifact contents have per-artifact and aggregate UTF-8 byte limits.' },
+] as const);
+
 const evidenceKinds = [
   'process-exit', 'process-output', 'http-request', 'http-response', 'browser-request',
   'browser-screenshot', 'browser-trace', 'mock-journal', 'native-exit', 'native-stdout',
@@ -8,6 +18,10 @@ const evidenceKinds = [
 
 const strictObject = (properties: Record<string, unknown>, required: string[]) => ({
   type: 'object', properties, required, additionalProperties: false,
+});
+const nonBlankString = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength, pattern: '\\S' });
+const absoluteHttpUrl = (maxLength: number) => ({
+  ...nonBlankString(maxLength), format: 'uri', pattern: '^https?://',
 });
 
 export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
@@ -27,14 +41,14 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
       items: {
         ...strictObject({
           id: { type: 'string', pattern: '^[A-Z][A-Z0-9-]{2,63}$' },
-          title: { type: 'string', minLength: 1, maxLength: 512 },
+          title: nonBlankString(512),
           comparison: { enum: ['head-only', 'base-head'] },
           risk: strictObject({
             level: { enum: ['low', 'medium', 'high'] },
-            reason: { type: 'string', minLength: 1, maxLength: 4096 },
+            reason: nonBlankString(4096),
           }, ['level', 'reason']),
-          source: { type: 'string', minLength: 1, maxLength: 4096 },
-          oracle: { type: 'string', minLength: 1, maxLength: 8192 },
+          source: nonBlankString(4096),
+          oracle: nonBlankString(8192),
           evidence: {
             type: 'array', maxItems: 32,
             items: {
@@ -42,7 +56,7 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
                 { enum: evidenceKinds },
                 strictObject({
                   kind: { enum: evidenceKinds },
-                  description: { type: 'string', minLength: 1, maxLength: 2048 },
+                  description: nonBlankString(2048),
                 }, ['kind', 'description']),
               ],
             },
@@ -75,16 +89,21 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
   },
   $defs: {
     command: strictObject({
-      bin: { type: 'string', minLength: 1, maxLength: 256 },
+      bin: nonBlankString(256),
       args: { type: 'array', maxItems: TEST_PLAN_LIMITS.commandArgs, items: { type: 'string', maxLength: 4096 } },
       cwd: { type: 'string', maxLength: 4096 },
       envKeys: { type: 'array', maxItems: 64, items: { type: 'string', pattern: '^[A-Za-z_][A-Za-z0-9_]{0,127}$' } },
     }, ['bin', 'args', 'cwd', 'envKeys']),
     locator: strictObject({
-      by: { enum: ['role', 'text', 'label', 'testId', 'css'] },
-      value: { type: 'string', minLength: 1, maxLength: 4096 },
-      name: { type: 'string', minLength: 1, maxLength: 4096 },
+      by: { enum: ['role', 'text', 'label', 'placeholder', 'testId', 'css'] },
+      value: nonBlankString(4096),
+      name: nonBlankString(4096),
     }, ['by', 'value']),
+    jsonPointer: {
+      type: 'string',
+      maxLength: 2048,
+      pattern: '^(?:/(?:[^~\\u0000-\\u001F\\u007F]|~[01]){0,256}){0,64}$',
+    },
     jsonValue: {
       anyOf: [
         { type: 'null' }, { type: 'boolean' }, { type: 'number' },
@@ -100,18 +119,18 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
     },
     jsonAssertion: {
       oneOf: [
-        strictObject({ kind: { const: 'jsonEquals' }, path: { type: 'string', maxLength: 2048 }, equals: { $ref: '#/$defs/jsonValue' } }, ['kind', 'path', 'equals']),
+        strictObject({ kind: { const: 'jsonEquals' }, path: { $ref: '#/$defs/jsonPointer' }, equals: { $ref: '#/$defs/jsonValue' } }, ['kind', 'path', 'equals']),
         {
-          ...strictObject({ kind: { const: 'jsonNumberRange' }, path: { type: 'string', maxLength: 2048 }, min: { type: 'number' }, max: { type: 'number' } }, ['kind', 'path']),
+          ...strictObject({ kind: { const: 'jsonNumberRange' }, path: { $ref: '#/$defs/jsonPointer' }, min: { type: 'number' }, max: { type: 'number' } }, ['kind', 'path']),
           anyOf: [{ required: ['min'] }, { required: ['max'] }],
         },
-        strictObject({ kind: { const: 'jsonContains' }, path: { type: 'string', maxLength: 2048 }, value: { $ref: '#/$defs/jsonValue' } }, ['kind', 'path', 'value']),
-        strictObject({ kind: { const: 'jsonRequiredKeys' }, path: { type: 'string', maxLength: 2048 }, keys: { type: 'array', minItems: 1, maxItems: 64, items: { type: 'string', minLength: 1, maxLength: 256 } } }, ['kind', 'path', 'keys']),
+        strictObject({ kind: { const: 'jsonContains' }, path: { $ref: '#/$defs/jsonPointer' }, value: { $ref: '#/$defs/jsonValue' } }, ['kind', 'path', 'value']),
+        strictObject({ kind: { const: 'jsonRequiredKeys' }, path: { $ref: '#/$defs/jsonPointer' }, keys: { type: 'array', minItems: 1, maxItems: 64, items: nonBlankString(256) } }, ['kind', 'path', 'keys']),
       ],
     },
     browserStep: {
       oneOf: [
-        strictObject({ op: { const: 'goto' }, path: { type: 'string', minLength: 1, maxLength: 4096 } }, ['op', 'path']),
+        strictObject({ op: { const: 'goto' }, path: nonBlankString(4096) }, ['op', 'path']),
         strictObject({ op: { const: 'click' }, locator: { $ref: '#/$defs/locator' } }, ['op', 'locator']),
         strictObject({ op: { const: 'fill' }, locator: { $ref: '#/$defs/locator' }, value: { type: 'string', maxLength: TEST_PLAN_LIMITS.stringCharacters } }, ['op', 'locator', 'value']),
         strictObject({ op: { const: 'assertVisible' }, locator: { $ref: '#/$defs/locator' } }, ['op', 'locator']),
@@ -119,13 +138,13 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
         strictObject({ op: { const: 'assertText' }, locator: { $ref: '#/$defs/locator' }, value: { type: 'string', maxLength: TEST_PLAN_LIMITS.stringCharacters } }, ['op', 'locator', 'value']),
         strictObject({
           op: { const: 'assertRequestJson' },
-          urlPattern: { type: 'string', minLength: 1, maxLength: 4096 },
-          path: { type: 'string', maxLength: 2048 }, equals: { $ref: '#/$defs/jsonValue' },
+          urlPattern: nonBlankString(4096),
+          path: { $ref: '#/$defs/jsonPointer' }, equals: { $ref: '#/$defs/jsonValue' },
         }, ['op', 'urlPattern', 'path', 'equals']),
       ],
     },
     routeMock: strictObject({
-      urlPattern: { type: 'string', minLength: 1, maxLength: 4096 },
+      urlPattern: nonBlankString(4096),
       method: { enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] },
       status: { type: 'integer', minimum: 100, maximum: 599 },
       headers: { $ref: '#/$defs/headers' }, body: { $ref: '#/$defs/jsonValue' },
@@ -136,7 +155,7 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
     }, ['kind', 'command', 'expectedExitCode']),
     httpAction: strictObject({
       kind: { const: 'http' }, method: { enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] },
-      url: { type: 'string', minLength: 1, maxLength: 8192 }, headers: { $ref: '#/$defs/headers' },
+      url: absoluteHttpUrl(8192), headers: { $ref: '#/$defs/headers' },
       body: { $ref: '#/$defs/jsonValue' },
       assertions: {
         type: 'array', minItems: 1, maxItems: 64,
@@ -144,16 +163,16 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
       },
     }, ['kind', 'method', 'url', 'assertions']),
     browserAction: strictObject({
-      kind: { const: 'browser' }, baseUrl: { type: 'string', minLength: 1, maxLength: 8192 },
+      kind: { const: 'browser' }, baseUrl: absoluteHttpUrl(8192),
       start: { $ref: '#/$defs/command' },
       routeMocks: { type: 'array', maxItems: TEST_PLAN_LIMITS.routeMocks, items: { $ref: '#/$defs/routeMock' } },
       steps: { type: 'array', minItems: 1, maxItems: TEST_PLAN_LIMITS.browserSteps, items: { $ref: '#/$defs/browserStep' } },
     }, ['kind', 'baseUrl', 'routeMocks', 'steps']),
     mockAction: strictObject({
-      kind: { const: 'mock' }, journalUrl: { type: 'string', minLength: 1, maxLength: 8192 },
+      kind: { const: 'mock' }, journalUrl: absoluteHttpUrl(8192),
       request: strictObject({
         method: { enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] },
-        path: { type: 'string', minLength: 1, maxLength: 4096 }, body: { $ref: '#/$defs/jsonValue' },
+        path: nonBlankString(4096), body: { $ref: '#/$defs/jsonValue' },
       }, ['method', 'path']),
       assertions: {
         ...strictObject({
@@ -167,13 +186,16 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
       },
     }, ['kind', 'journalUrl', 'request', 'assertions']),
     generatedArtifact: strictObject({
-      relativePath: { type: 'string', minLength: 1, maxLength: 4096, pattern: '^[A-Za-z0-9._/-]+$' },
+      relativePath: {
+        type: 'string', minLength: 1, maxLength: 4096,
+        pattern: '^(?!/)(?!.*(?:^|/)(?:\\.{1,2})(?:/|$))(?!.*//)(?!.*[^/]{256})[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$',
+      },
       content: { type: 'string', maxLength: TEST_PLAN_LIMITS.artifactBytes, 'x-maxUtf8Bytes': TEST_PLAN_LIMITS.artifactBytes },
       purpose: { enum: ['test', 'fixture', 'mock'] },
     }, ['relativePath', 'content', 'purpose']),
     gap: strictObject({
-      code: { type: 'string', minLength: 1, maxLength: 256 },
-      detail: { type: 'string', minLength: 1, maxLength: 4096 },
+      code: nonBlankString(256),
+      detail: nonBlankString(4096),
       severity: { enum: ['blocking', 'warning'] },
     }, ['code', 'detail']),
   },

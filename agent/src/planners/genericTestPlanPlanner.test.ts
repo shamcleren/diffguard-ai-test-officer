@@ -7,6 +7,7 @@ import type { RepositoryScan } from '../scanners/repositoryScanner.js';
 import type { ChangeAnalysis } from '../types.js';
 import {
   PR_1684_ANALYSIS,
+  PR_1684_CHECKOUT_EVIDENCE,
   PR_1684_CONTEXT,
   PR_1684_QUERY_ENDPOINT,
   PR_1684_RUNTIME_PLAN,
@@ -102,6 +103,7 @@ test('plans dedicated recall-channel coverage for PR 1684', async () => {
   const plan = await planGenericTests({
     context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
     runtime, browserMock: 'allow', webBaseUrl: PR_1684_WEB_BASE_URL,
+    checkoutEvidence: PR_1684_CHECKOUT_EVIDENCE,
   });
 
   const text = plan.items.map((item) => `${item.title} ${item.oracle}`).join('\n');
@@ -117,10 +119,14 @@ test('plans dedicated recall-channel coverage for PR 1684', async () => {
   assert.ok(plan.items.some((item) => item.action.kind === 'browser'));
   assert.ok(plan.items.every((item) => !/^M-00[1-6]$/.test(item.id)));
   assert.ok(!plan.gaps.some((gap) => gap.severity === 'blocking'));
-  const prompt = JSON.parse(runtime.calls[0]?.userPrompt ?? '{}') as { riskHints?: string[] };
+  const prompt = JSON.parse(runtime.calls[0]?.userPrompt ?? '{}') as {
+    riskHints?: string[];
+    semanticContract?: Array<{ code?: string; description?: string }>;
+  };
   assert.ok(prompt.riskHints?.some((hint) => /UI state/.test(hint)));
   assert.ok(prompt.riskHints?.some((hint) => /request payload/.test(hint)));
   assert.ok(prompt.riskHints?.some((hint) => /type contract/.test(hint)));
+  assert.ok(prompt.semanticContract?.some((entry) => entry.code === 'ordered-number-ranges' && entry.description));
   assert.equal(PR_1684_CONTEXT.source?.title, 'feat: 知识库前端支持 recall_channels 多选召回通道（BM25 词法） --story=135931166');
   assert.equal(PR_1684_CONTEXT.source?.baseRef, 'develop');
   assert.equal(PR_1684_CONTEXT.source?.baseSha, 'cc3b276153f41131a0721476226520f4293f230d');
@@ -130,8 +136,10 @@ test('plans dedicated recall-channel coverage for PR 1684', async () => {
   assert.match(PR_1684_CONTEXT.diffText, /语义检索|BM25 词法/);
   assert.match(PR_1684_CONTEXT.diffText, /rrf_weights|query_function/);
   assert.equal(PR_1684_QUERY_ENDPOINT, '/api/proxy/bkaidev/resource/knowledgebase/v1/knowledgebase/query/');
-  assert.match(PR_1684_CONTEXT.diffText, /\/agent-develop\/knowledgebase-search/);
-  assert.match(PR_1684_CONTEXT.diffText, /\/api\/proxy\/bkaidev\/resource\/knowledgebase\/v1\/knowledgebase\/query\//);
+  assert.doesNotMatch(PR_1684_CONTEXT.diffText, /routerPath|queryEndpoint/);
+  const checkoutClips = PR_1684_CHECKOUT_EVIDENCE.relevantFileClips.map((clip) => clip.content).join('\n');
+  assert.match(checkoutClips, /agent-develop[\s\S]*knowledgebase-search/);
+  assert.match(checkoutClips, /apiPrefix[\s\S]*knowledgebase\/query/);
 
   const recallItems = plan.items.filter((item) => item.source.startsWith('requirement:recall-'));
   assert.equal(recallItems.length, 5);
@@ -146,14 +154,14 @@ test('plans dedicated recall-channel coverage for PR 1684', async () => {
   assert.ok(last?.kind === 'browser' && last.steps.some((step) => step.op === 'click')
     && last.steps.some((step) => step.op === 'assertText' && /语义检索/.test(step.value)));
   const states = actions['requirement:recall-state-modes'];
-  assert.ok(states?.kind === 'browser' && states.steps.filter((step) => step.op === 'click').length >= 3);
+  assert.ok(states?.kind === 'browser' && states.steps.filter((step) => step.op === 'click').length === 2);
   assert.ok(states?.kind === 'browser' && states.steps.filter((step) => step.op === 'assertText').length >= 3);
   const payloadAction = actions['requirement:recall-payload-mapping'];
   assert.deepEqual(payloadAction?.kind === 'browser'
     ? payloadAction.steps.filter((step) => step.op === 'assertRequestJson').map((step) => step.path).sort()
-    : [], ['/query_function', '/recall_channels']);
+    : [], ['/query_function', '/query_function', '/query_function', '/recall_channels', '/recall_channels', '/recall_channels']);
   const rrf = actions['requirement:recall-rrf-weights'];
-  assert.ok(rrf?.kind === 'browser' && rrf.steps.filter((step) => step.op === 'fill').length >= 2);
+  assert.ok(rrf?.kind === 'browser' && rrf.steps.filter((step) => step.op === 'fill').length === 1);
   assert.ok(rrf?.kind === 'browser' && rrf.steps.some((step) => step.op === 'assertVisible') && rrf.steps.some((step) => step.op === 'assertHidden'));
   const summary = actions['requirement:recall-result-summary'];
   assert.ok(summary?.kind === 'browser' && summary.steps.some((step) => step.op === 'click') && summary.steps.some((step) => step.op === 'assertText'));
@@ -295,6 +303,7 @@ test('uses a blocking gap when semantic high-risk requirements lack executable r
   const plan = await planGenericTests({
     context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
     runtime, browserMock: 'allow', webBaseUrl: PR_1684_WEB_BASE_URL,
+    checkoutEvidence: PR_1684_CHECKOUT_EVIDENCE,
   });
 
   assert.ok(plan.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
@@ -323,6 +332,7 @@ test('does not accept keyword-rich but non-executable recall claims or untrusted
   const fallback = await planGenericTests({
     context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
     runtime: claimed, browserMock: 'allow', webBaseUrl: PR_1684_WEB_BASE_URL,
+    checkoutEvidence: PR_1684_CHECKOUT_EVIDENCE,
   });
   assert.equal(claimed.calls.length, 2);
   assert.ok(fallback.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
@@ -331,7 +341,7 @@ test('does not accept keyword-rich but non-executable recall claims or untrusted
   const untrusted = new SequenceRuntime([PR_1684_RUNTIME_PLAN, PR_1684_RUNTIME_PLAN]);
   const noOrigin = await planGenericTests({
     context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
-    runtime: untrusted, browserMock: 'allow',
+    runtime: untrusted, browserMock: 'allow', checkoutEvidence: PR_1684_CHECKOUT_EVIDENCE,
   });
   assert.ok(noOrigin.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
 
@@ -371,7 +381,121 @@ test('blocks generic high-risk runtime gaps and repairs wrapped provider validat
   assert.equal(wrapped.calls.length, 2);
   assert.equal(wrapped.calls[1]?.task, 'test-planning-repair');
   assert.ok(repaired.items.some((item) => item.id === 'BROWSER-SMOKE'));
-  const repair = JSON.parse(wrapped.calls[1]?.userPrompt ?? '{}') as { errors?: string[]; outputContract?: { $schema?: string } };
-  assert.ok(repair.errors?.some((issue) => /^<root>|^\$/.test(issue)));
+  const repair = JSON.parse(wrapped.calls[1]?.userPrompt ?? '{}') as {
+    errors?: Array<{ path?: string; code?: string; expected?: string }>;
+    outputContract?: { $schema?: string };
+    semanticContract?: Array<{ code?: string; description?: string }>;
+  };
+  assert.ok(repair.errors?.some((issue) => issue.path === '$'
+    && issue.code === 'invalid_schema_or_canonical_test_plan' && Boolean(issue.expected)));
   assert.match(repair.outputContract?.$schema ?? '', /json-schema/);
+  assert.ok(repair.semanticContract?.some((entry) => entry.code === 'canonical-plain-json' && entry.description));
 });
+
+test('requires revision-bound checkout evidence before accepting recall browser semantics', async () => {
+  const runtime = new SequenceRuntime([PR_1684_RUNTIME_PLAN, PR_1684_RUNTIME_PLAN]);
+  const plan = await planGenericTests({
+    context: PR_1684_CONTEXT,
+    scan: PR_1684_SCAN,
+    changeAnalysis: PR_1684_ANALYSIS,
+    runtime,
+    browserMock: 'allow',
+    webBaseUrl: PR_1684_WEB_BASE_URL,
+  });
+
+  assert.equal(runtime.calls.length, 2);
+  assert.ok(plan.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
+  assert.ok(plan.items.every((item) => item.action.kind === 'native'));
+});
+
+test('rejects adversarial recall plans that use unordered or unrelated browser evidence', async () => {
+  const adversarialPlans: Array<[string, TestPlan]> = [
+    ['correct route appears only after the semantic interaction', mutateRecallPlan('RECALL-LAST-CHANNEL', (item) => {
+      if (item.action.kind !== 'browser') return;
+      item.action.steps = [
+        { op: 'goto', path: '/untrusted/other-page' },
+        { op: 'click', locator: { by: 'text', value: '语义检索' } },
+        { op: 'assertText', locator: { by: 'label', value: '检索方式' }, value: '语义检索' },
+        { op: 'goto', path: '/agent-develop/knowledgebase-search' },
+      ];
+    })],
+    ['a broad unrelated route mock is attached to DOM-only coverage', mutateRecallPlan('RECALL-RRF-WEIGHTS', (item) => {
+      if (item.action.kind !== 'browser') return;
+      item.action.routeMocks = [{ urlPattern: '**/*', status: 200, body: { copied: 'RRF' } }];
+    })],
+    ['unrelated click and body text for last-channel protection', mutateRecallPlan('RECALL-LAST-CHANNEL', (item) => {
+      if (item.action.kind !== 'browser') return;
+      item.action.steps = [
+        { op: 'goto', path: '/agent-develop/knowledgebase-search' },
+        { op: 'click', locator: { by: 'text', value: 'unrelated control' } },
+        { op: 'assertText', locator: { by: 'css', value: 'body' }, value: 'unrelated control' },
+      ];
+    })],
+    ['unrelated clicks and prewritten state words', mutateRecallPlan('RECALL-STATE-MODES', (item) => {
+      if (item.action.kind !== 'browser') return;
+      item.action.steps = [
+        { op: 'goto', path: '/agent-develop/knowledgebase-search' },
+        { op: 'assertText', locator: { by: 'css', value: 'body' }, value: 'dense-only' },
+        { op: 'assertText', locator: { by: 'css', value: 'body' }, value: 'bm25-only' },
+        { op: 'assertText', locator: { by: 'css', value: 'body' }, value: 'dense bm25 mixed' },
+        { op: 'click', locator: { by: 'text', value: 'unrelated one' } },
+        { op: 'click', locator: { by: 'text', value: 'unrelated two' } },
+        { op: 'click', locator: { by: 'text', value: 'unrelated three' } },
+      ];
+    })],
+    ['wrong endpoint and dense plus mixed mapping', mutateRecallPlan('RECALL-PAYLOAD-MAPPING', (item) => {
+      if (item.action.kind !== 'browser') return;
+      item.action.steps = [
+        { op: 'goto', path: '/agent-develop/knowledgebase-search' },
+        { op: 'assertRequestJson', urlPattern: '/wrong/query/', path: '/recall_channels', equals: ['dense'] },
+        { op: 'assertRequestJson', urlPattern: '/wrong/query/', path: '/query_function', equals: 'mixed' },
+      ];
+    })],
+    ['body copy masquerading as ordered RRF interaction', mutateRecallPlan('RECALL-RRF-WEIGHTS', (item) => {
+      if (item.action.kind !== 'browser') return;
+      item.action.steps = [
+        { op: 'goto', path: '/agent-develop/knowledgebase-search' },
+        { op: 'click', locator: { by: 'text', value: 'unrelated control' } },
+        { op: 'assertVisible', locator: { by: 'css', value: 'body RRF' } },
+        { op: 'click', locator: { by: 'text', value: 'another unrelated control' } },
+        { op: 'fill', locator: { by: 'css', value: 'body RRF' }, value: '60' },
+        { op: 'assertText', locator: { by: 'css', value: 'body dense' }, value: '60%' },
+        { op: 'assertText', locator: { by: 'css', value: 'body bm25' }, value: '40%' },
+        { op: 'assertHidden', locator: { by: 'css', value: 'body RRF' } },
+      ];
+    })],
+    ['settings text masquerading as result summary', mutateRecallPlan('RECALL-RESULT-SUMMARY', (item) => {
+      if (item.action.kind !== 'browser') return;
+      item.action.steps = [
+        { op: 'goto', path: '/agent-develop/knowledgebase-search' },
+        { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
+        { op: 'assertText', locator: { by: 'label', value: '检索方式' }, value: '语义检索 + BM25 词法检索' },
+      ];
+    })],
+  ];
+
+  for (const [label, candidate] of adversarialPlans) {
+    const runtime = new SequenceRuntime([candidate, candidate]);
+    const plan = await planGenericTests({
+      context: PR_1684_CONTEXT,
+      scan: PR_1684_SCAN,
+      changeAnalysis: PR_1684_ANALYSIS,
+      runtime,
+      browserMock: 'allow',
+      webBaseUrl: PR_1684_WEB_BASE_URL,
+      checkoutEvidence: PR_1684_CHECKOUT_EVIDENCE,
+    });
+    assert.ok(
+      plan.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'),
+      label,
+    );
+  }
+});
+
+function mutateRecallPlan(id: string, mutate: (item: TestPlanItem) => void): TestPlan {
+  const candidate = structuredClone(PR_1684_RUNTIME_PLAN);
+  const item = candidate.items.find((entry) => entry.id === id);
+  assert.ok(item, `fixture item ${id} exists`);
+  mutate(item);
+  return candidate;
+}

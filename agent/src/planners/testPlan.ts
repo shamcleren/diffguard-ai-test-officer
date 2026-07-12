@@ -21,6 +21,9 @@ export const TEST_PLAN_LIMITS = Object.freeze({
 });
 
 const nonEmptyText = (maximum: number) => z.string().trim().min(1).max(maximum);
+const absoluteHttpUrl = (maximum: number) => nonEmptyText(maximum).url().refine((value) => {
+  try { return ['http:', 'https:'].includes(new URL(value).protocol); } catch { return false; }
+}, 'URL must be an absolute HTTP(S) URL.');
 const boundedString = z.string().max(TEST_PLAN_LIMITS.stringCharacters);
 const generatedPathSchema = z.string().min(1).max(4_096)
   .regex(/^[A-Za-z0-9._/-]+$/, 'Generated artifact paths must use portable ASCII characters.')
@@ -90,11 +93,11 @@ export const COMMAND_SCHEMA = z.object({
   bin: nonEmptyText(256),
   args: z.array(z.string().max(4_096)).max(TEST_PLAN_LIMITS.commandArgs),
   cwd: z.string().max(4_096),
-  envKeys: z.array(envKey).max(64).default([]),
+  envKeys: z.array(envKey).max(64),
 }).strict();
 
 export const LOCATOR_SCHEMA = z.object({
-  by: z.enum(['role', 'text', 'label', 'testId', 'css']),
+  by: z.enum(['role', 'text', 'label', 'placeholder', 'testId', 'css']),
   value: nonEmptyText(4_096),
   name: nonEmptyText(4_096).optional(),
 }).strict();
@@ -174,7 +177,7 @@ const nativeActionSchema = z.object({
 const httpActionSchema = z.object({
   kind: z.literal('http'),
   method: httpMethod,
-  url: nonEmptyText(8_192),
+  url: absoluteHttpUrl(8_192),
   headers: headersSchema.optional(),
   body: jsonValueSchema.optional(),
   assertions: z.array(z.union([statusAssertionSchema, JSON_ASSERTION_SCHEMA])).min(1).max(64),
@@ -182,15 +185,15 @@ const httpActionSchema = z.object({
 
 const browserActionSchema = z.object({
   kind: z.literal('browser'),
-  baseUrl: nonEmptyText(8_192),
+  baseUrl: absoluteHttpUrl(8_192),
   start: COMMAND_SCHEMA.optional(),
-  routeMocks: z.array(routeMockSchema).max(TEST_PLAN_LIMITS.routeMocks).default([]),
+  routeMocks: z.array(routeMockSchema).max(TEST_PLAN_LIMITS.routeMocks),
   steps: z.array(BROWSER_STEP_SCHEMA).min(1).max(TEST_PLAN_LIMITS.browserSteps),
 }).strict();
 
 const mockActionSchema = z.object({
   kind: z.literal('mock'),
-  journalUrl: nonEmptyText(8_192),
+  journalUrl: absoluteHttpUrl(8_192),
   request: z.object({
     method: httpMethod,
     path: nonEmptyText(4_096),
@@ -271,8 +274,8 @@ const planGapSchema = z.object({
 const testPlanBodySchema = z.object({
   version: z.literal(1),
   items: z.array(testPlanItemSchema).min(1).max(TEST_PLAN_LIMITS.items),
-  generatedArtifacts: z.array(GENERATED_ARTIFACT_SCHEMA).max(TEST_PLAN_LIMITS.generatedArtifacts).default([]),
-  gaps: z.array(planGapSchema).max(100).default([]),
+  generatedArtifacts: z.array(GENERATED_ARTIFACT_SCHEMA).max(TEST_PLAN_LIMITS.generatedArtifacts),
+  gaps: z.array(planGapSchema).max(100),
 }).strict().superRefine((plan, context) => {
   const totalArtifactBytes = plan.generatedArtifacts.reduce(
     (total, artifact) => total + Buffer.byteLength(artifact.content, 'utf8'),
