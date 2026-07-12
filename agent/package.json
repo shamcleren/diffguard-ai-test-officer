@@ -11,6 +11,8 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "1.2.1",
     "commander": "^12.1.0",
+    "fast-xml-parser": "^5.10.0",
+    "smol-toml": "^1.7.0",
     "yaml": "^2.6.1",
     "zod": "^3.25.0"
   },

@@ -1,9 +1,10 @@
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import YAML from 'yaml';
 import { z } from 'zod';
 import type { DeployContract } from '../types.js';
 import type { RepositoryScan, RepositoryScanGap } from '../scanners/repositoryScanner.js';
+import { readBoundedRegularFile } from '../fs/safeFileReader.js';
 
 const MAX_CONTRACT_BYTES = 256 * 1024;
 const MAX_YAML_ALIASES = 20;
@@ -111,7 +112,8 @@ export async function resolveDeployContract(path: string, scan?: RepositoryScan)
 }
 
 async function resolveLegacyContract(path: string): Promise<DeployContract> {
-  const parsed = await parseYamlText(await readFile(path, 'utf8'));
+  const read = await readBoundedRegularFile({ path, maxBytes: MAX_CONTRACT_BYTES });
+  const parsed = await parseYamlText(read.text);
   const contract = parseDeployContract(parsed);
   if (!contract.entrypoints.api?.baseUrl && !contract.entrypoints.web?.baseUrl) {
     throw new Error('Deploy contract requires entrypoints.api or entrypoints.web.');
@@ -154,13 +156,8 @@ async function loadContractYaml(path: string, rootDir: string): Promise<Record<s
   const approvedRoot = await realpath(resolve(rootDir));
   const absolute = isAbsolute(path) ? resolve(path) : resolve(approvedRoot, path);
   assertInside(approvedRoot, absolute);
-  const metadata = await lstat(absolute);
-  if (metadata.isSymbolicLink()) throw new Error('Deploy contract path must not be a symbolic link.');
-  if (!metadata.isFile()) throw new Error('Deploy contract path must be a regular file.');
-  if (metadata.size > MAX_CONTRACT_BYTES) throw new Error('Deploy contract YAML exceeds the maximum size.');
-  const actual = await realpath(absolute);
-  assertInside(approvedRoot, actual);
-  return parseYamlText(await readFile(actual, 'utf8'));
+  const read = await readBoundedRegularFile({ path: absolute, approvedRoot, maxBytes: MAX_CONTRACT_BYTES });
+  return parseYamlText(read.text);
 }
 
 async function parseYamlText(text: string): Promise<Record<string, unknown>> {
@@ -271,9 +268,13 @@ function addGap(gaps: RepositoryScanGap[], gap: RepositoryScanGap): void {
 }
 
 function sortGaps(gaps: RepositoryScanGap[]): RepositoryScanGap[] {
-  return [...gaps].sort((left, right) => left.code.localeCompare(right.code) || left.detail.localeCompare(right.detail));
+  return [...gaps].sort((left, right) => compareCodeUnits(left.code, right.code) || compareCodeUnits(left.detail, right.detail));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }

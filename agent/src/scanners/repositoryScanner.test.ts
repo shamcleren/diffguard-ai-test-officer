@@ -77,8 +77,8 @@ test('uses package-manager argv for compound scripts and never executes them', a
       lint: `eslint src && touch ${marker}`,
       test: 'vitest run',
       'test:integration': 'node integration.mjs | tee output.log',
-      build: 'NODE_ENV=production vite build',
-      typecheck: 'sh -c "tsc --noEmit"',
+      build: 'NODE_ENV=production vite build > output.log',
+      typecheck: 'sh -c "tsc --noEmit $(echo x)"',
       e2e: 'playwright test --grep "checkout flow"',
     },
   }));
@@ -229,4 +229,87 @@ test('bounds deep ancestor and manifest candidate expansion deterministically', 
   assert.ok(first.gaps.some((gap) => gap.code === 'manifest-candidates-truncated'));
   assert.ok(first.relevantFiles.includes('package.json'));
   assert.ok(first.components.some((component) => component.id === 'root-package'));
+});
+
+test('parses standard TOML fields without treating comments or unrelated tables as dependencies', async (t) => {
+  const fixture = await makeFixture(t);
+  await fixture.write('services/project/pyproject.toml', [
+    '# Django is documentation here, not a dependency',
+    '[project]',
+    'name = "real-service"',
+    'dependencies = ["FastAPI>=0.115"]',
+    '[tool.fake]',
+    'name = "fake-service"',
+    'dependencies = ["Django>=5"]',
+  ].join('\n'));
+  await fixture.write('services/poetry/pyproject.toml', [
+    '[tool.poetry]',
+    'name = "poetry-service"',
+    '[tool.poetry.dependencies]',
+    'python = "^3.11"',
+    'Django = "^5.1"',
+  ].join('\n'));
+
+  const scan = await scanRepository({
+    rootDir: fixture.root,
+    changedPaths: ['services/project/app.py', 'services/poetry/app.py'],
+  });
+
+  assert.ok(scan.components.some((item) => item.id === 'real-service' && item.framework === 'fastapi' && item.role === 'api'));
+  assert.ok(scan.components.some((item) => item.id === 'poetry-service' && item.framework === 'django' && item.role === 'api'));
+  assert.ok(!scan.components.some((item) => item.id === 'fake-service'));
+});
+
+test('parses Maven project artifact and standard dependencies without selecting parent coordinates', async (t) => {
+  const fixture = await makeFixture(t);
+  await fixture.write('services/java/pom.xml', [
+    '<?xml version="1.0"?>',
+    '<project>',
+    '  <parent><groupId>org.example</groupId><artifactId>parent-bom</artifactId><version>1</version></parent>',
+    '  <artifactId>child-service</artifactId>',
+    '  <dependencies>',
+    '    <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>',
+    '  </dependencies>',
+    '</project>',
+  ].join('\n'));
+
+  const scan = await scanRepository({ rootDir: fixture.root, changedPaths: ['services/java/src/App.java'] });
+
+  assert.ok(scan.components.some((item) => item.id === 'child-service' && item.framework === 'spring-boot' && item.role === 'api'));
+  assert.ok(!scan.components.some((item) => item.id === 'parent-bom'));
+});
+
+test('preserves empty quoted argv and falls back when escaping or quotes are ambiguous', async (t) => {
+  const fixture = await makeFixture(t);
+  await fixture.write('package.json', JSON.stringify({
+    scripts: {
+      test: 'vitest --grep ""',
+      'test:integration': "vitest --grep ''",
+      e2e: 'playwright test escaped\\ space',
+      build: 'vite build --mode "unterminated',
+    },
+  }));
+
+  const scan = await scanRepository({ rootDir: fixture.root, changedPaths: ['package.json'] });
+
+  assert.deepEqual(scan.commands.map(({ name, bin, args }) => ({ name, bin, args })), [
+    { name: 'build', bin: 'npm', args: ['run', 'build'] },
+    { name: 'e2e', bin: 'npm', args: ['run', 'e2e'] },
+    { name: 'integration', bin: 'vitest', args: ['--grep', ''] },
+    { name: 'unit', bin: 'vitest', args: ['--grep', ''] },
+  ]);
+});
+
+test('uses locale-independent UTF-16 code-unit ordering', async (t) => {
+  const fixture = await makeFixture(t);
+  for (const root of ['z', 'ä', 'A']) {
+    await fixture.write(`${root}/package.json`, JSON.stringify({ name: root }));
+  }
+
+  const scan = await scanRepository({
+    rootDir: fixture.root,
+    changedPaths: ['z/file.ts', 'ä/file.ts', 'A/file.ts'],
+  });
+
+  assert.deepEqual(scan.components.map((component) => component.root), ['A', 'z', 'ä']);
 });

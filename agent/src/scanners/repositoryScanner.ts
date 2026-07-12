@@ -1,6 +1,8 @@
-import { constants } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { XMLParser } from 'fast-xml-parser';
+import { parse as parseToml } from 'smol-toml';
+import { readBoundedRegularFile, SafeFileReadError } from '../fs/safeFileReader.js';
 
 export type DetectedCommandName = 'lint' | 'typecheck' | 'build' | 'unit' | 'integration' | 'e2e' | 'dev';
 export type DetectedPackageManager = 'npm' | 'pnpm' | 'yarn' | 'uv' | 'pip' | 'go' | 'maven' | 'gradle';
@@ -73,7 +75,7 @@ export const REPOSITORY_SCAN_LIMITS = Object.freeze({
   pathCharacters: 4_096,
   pathSegments: 64,
 });
-const COMPOUND_SHELL = /(?:&&|\|\||[|;&<>`()\n\r]|\$|\*|\?|^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=)/;
+const COMPOUND_SHELL = /(?:&&|\|\||[|;&<>`()\\\n\r]|\$|\*|\?|^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=)/;
 const UNSAFE_SEGMENT = /[\u0000\r\n]/;
 const SHELL_LAUNCHERS = new Set([
   '.', 'alias', 'bash', 'builtin', 'cd', 'cmd', 'cmd.exe', 'command', 'cross-env',
@@ -82,6 +84,15 @@ const SHELL_LAUNCHERS = new Set([
   'shift', 'source', 'sudo', 'time', 'timeout', 'trap', 'typeset', 'ulimit', 'umask',
   'unalias', 'unset', 'wait', 'zsh',
 ]);
+const pomParser = new XMLParser({
+  processEntities: false,
+  htmlEntities: false,
+  maxNestedTags: 64,
+  parseTagValue: false,
+  parseAttributeValue: false,
+  trimValues: true,
+  ignoreAttributes: true,
+});
 
 interface CandidateFile {
   absolute: string;
@@ -97,7 +108,7 @@ export async function scanRepository(input: ScanRepositoryInput): Promise<Reposi
   for (const path of input.changedPaths) validateRelativeInput(path);
   const rootDir = await realpath(resolve(input.rootDir));
   const gaps: RepositoryScanGap[] = [];
-  const allChangedPaths = [...new Set(input.changedPaths)].sort();
+  const allChangedPaths = [...new Set(input.changedPaths)].sort(compareCodeUnits);
   const changedPaths = allChangedPaths.slice(0, REPOSITORY_SCAN_LIMITS.changedPaths);
   if (allChangedPaths.length > changedPaths.length) {
     gaps.push({
@@ -204,7 +215,7 @@ export async function scanRepository(input: ScanRepositoryInput): Promise<Reposi
     if (file === 'oversized') oversizedRelevant = true;
     else if (file) relevant.add(file);
   }
-  const allRelevant = [...relevant].sort();
+  const allRelevant = [...relevant].sort(compareCodeUnits);
   if (allRelevant.length > REPOSITORY_SCAN_LIMITS.relevantFiles || oversizedRelevant) {
     gaps.push({
       code: 'relevant-files-truncated',
@@ -278,50 +289,34 @@ async function readKnownFile(
   const absolute = resolve(rootDir, relativePath);
   assertLexicallyInside(rootDir, absolute);
   try {
-    const metadata = await lstat(absolute);
-    if (metadata.isSymbolicLink()) throw new Error('Repository scan refuses symbolic link manifest candidates.');
-    if (!metadata.isFile()) return { bytesRead: 0 };
-    const actual = await realpath(absolute);
-    assertReallyInside(rootDir, actual);
-    const handle = await open(actual, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      const openedMetadata = await handle.stat();
-      if (!openedMetadata.isFile()) return { bytesRead: 0 };
-      if (openedMetadata.size > REPOSITORY_SCAN_LIMITS.manifestBytes) {
-        gaps.push({ code: 'manifest-too-large', detail: `Manifest ${relativePath} exceeds the bounded scan size.` });
-        return { bytesRead: 0 };
-      }
-      if (openedMetadata.size > remainingAggregateBytes) {
+    const readLimit = Math.min(REPOSITORY_SCAN_LIMITS.manifestBytes, Math.max(0, remainingAggregateBytes));
+    const read = await readBoundedRegularFile({ path: absolute, approvedRoot: rootDir, maxBytes: readLimit });
+    return {
+      candidate: { absolute: read.realPath, relative: relativePath, name: basename(relativePath), contents: read.text },
+      bytesRead: read.bytesRead,
+    };
+  } catch (error) {
+    if (isMissing(error)) return { bytesRead: 0 };
+    if (error instanceof SafeFileReadError && error.reason === 'too-large') {
+      if (remainingAggregateBytes < REPOSITORY_SCAN_LIMITS.manifestBytes) {
         gaps.push({
           code: 'manifest-bytes-truncated',
           detail: `Manifest content scanning is limited to ${REPOSITORY_SCAN_LIMITS.aggregateManifestBytes} aggregate bytes.`,
         });
-        return { bytesRead: 0 };
+      } else {
+        gaps.push({ code: 'manifest-too-large', detail: `Manifest ${relativePath} exceeds the bounded scan size.` });
       }
-      const read = await readOpenedFile(handle, openedMetadata.size);
-      return {
-        candidate: { absolute: actual, relative: relativePath, name: basename(relativePath), contents: read.contents },
-        bytesRead: read.bytesRead,
-      };
-    } finally {
-      await handle.close();
+      return { bytesRead: 0 };
     }
-  } catch (error) {
-    if (isMissing(error)) return { bytesRead: 0 };
-    if (isErrno(error, 'ELOOP')) throw new Error('Repository scan refuses symbolic link manifest candidates.');
+    if (error instanceof SafeFileReadError && error.reason === 'not-regular') {
+      gaps.push({ code: 'manifest-not-regular', detail: `Manifest candidate ${relativePath} is not a regular file.` });
+      return { bytesRead: 0 };
+    }
+    if (error instanceof SafeFileReadError && error.reason === 'symbolic-link') {
+      throw new Error('Repository scan refuses symbolic link manifest candidates.');
+    }
     throw error;
   }
-}
-
-async function readOpenedFile(handle: Awaited<ReturnType<typeof open>>, size: number): Promise<{ contents: string; bytesRead: number }> {
-  const buffer = Buffer.alloc(size);
-  let offset = 0;
-  while (offset < size) {
-    const { bytesRead } = await handle.read(buffer, offset, size - offset, offset);
-    if (bytesRead === 0) break;
-    offset += bytesRead;
-  }
-  return { contents: buffer.subarray(0, offset).toString('utf8'), bytesRead: offset };
 }
 
 async function inspectRelevantFile(rootDir: string, relativePath: string): Promise<string | 'oversized' | undefined> {
@@ -373,8 +368,8 @@ function parsePackage(
   }
   const dependencies = { ...recordOfStrings(parsed.dependencies), ...recordOfStrings(parsed.devDependencies) };
   const framework = detectJsFramework(dependencies);
-  const role = framework ? 'web' : detectApiFramework(dependencies) ? 'api' : 'unknown';
   const apiFramework = detectApiFramework(dependencies);
+  const role = framework ? 'web' : apiFramework ? 'api' : 'unknown';
   const engines = recordOfStrings(parsed.engines);
   const runtime = engines.node ? `node ${engines.node}` : 'node';
   const root = directoryOf(candidate.relative);
@@ -388,7 +383,7 @@ function parsePackage(
   });
 
   const scripts = recordOfStrings(parsed.scripts);
-  for (const [scriptName, script] of Object.entries(scripts).sort(([left], [right]) => left.localeCompare(right))) {
+  for (const [scriptName, script] of Object.entries(scripts).sort(([left], [right]) => compareCodeUnits(left, right))) {
     const commandName = classifyScript(scriptName);
     if (!commandName || commandName === 'dev') continue;
     const direct = parseSingleCommand(script);
@@ -403,13 +398,27 @@ function parsePackage(
 }
 
 function parsePyproject(candidate: CandidateFile, components: RepositoryComponent[], gaps: RepositoryScanGap[]): void {
-  if (!/^\s*\[(?:project|tool\.)[^\]]*\]/m.test(candidate.contents) || hasUnclosedTomlHeader(candidate.contents)) {
+  let parsed: unknown;
+  try {
+    parsed = parseToml(candidate.contents, { maxDepth: 20 });
+  } catch {
+    malformedGap(gaps, candidate.relative);
+    return;
+  }
+  if (!isRecord(parsed)) {
     malformedGap(gaps, candidate.relative);
     return;
   }
   const root = directoryOf(candidate.relative);
-  const projectName = candidate.contents.match(/^\s*name\s*=\s*["']([^"']+)["']/m)?.[1];
-  const framework = /\b(?:django|fastapi|flask)\b/i.exec(candidate.contents)?.[0]?.toLowerCase();
+  const project = isRecord(parsed.project) ? parsed.project : undefined;
+  const tool = isRecord(parsed.tool) ? parsed.tool : undefined;
+  const poetry = isRecord(tool?.poetry) ? tool.poetry : undefined;
+  const projectName = stringValue(project?.name) ?? stringValue(poetry?.name);
+  const dependencies = [
+    ...stringArray(project?.dependencies),
+    ...Object.keys(isRecord(poetry?.dependencies) ? poetry.dependencies : {}).filter((name) => name.toLowerCase() !== 'python'),
+  ];
+  const framework = detectPythonFramework(dependencies);
   addComponent(components, {
     id: projectName ?? (root || basename(dirname(candidate.absolute))),
     root,
@@ -446,16 +455,33 @@ function parsePom(
   commands: DetectedCommand[],
   gaps: RepositoryScanGap[],
 ): void {
-  if (!/<project(?:\s|>)/.test(candidate.contents) || !/<\/project>\s*$/.test(candidate.contents)) {
+  let parsed: unknown;
+  try {
+    if (/<!DOCTYPE|<!ENTITY/i.test(candidate.contents)) throw new Error('XML document types and entities are disabled.');
+    parsed = pomParser.parse(candidate.contents, true);
+  } catch {
     malformedGap(gaps, candidate.relative);
     return;
   }
-  const artifact = candidate.contents.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1];
+  const project = isRecord(parsed) && isRecord(parsed.project) ? parsed.project : undefined;
+  if (!project) {
+    malformedGap(gaps, candidate.relative);
+    return;
+  }
+  const artifact = stringValue(project.artifactId);
+  const dependenciesNode = isRecord(project.dependencies) ? project.dependencies.dependency : undefined;
+  const dependencies = (Array.isArray(dependenciesNode) ? dependenciesNode : [dependenciesNode]).filter(isRecord);
+  const framework = dependencies.some((dependency) => {
+    const group = stringValue(dependency.groupId)?.toLowerCase() ?? '';
+    const dependencyArtifact = stringValue(dependency.artifactId)?.toLowerCase() ?? '';
+    return group.startsWith('org.springframework') || dependencyArtifact.startsWith('spring-boot');
+  }) ? 'spring-boot' : undefined;
   addComponent(components, {
     id: artifact ?? (directoryOf(candidate.relative) || basename(dirname(candidate.absolute))),
     root: directoryOf(candidate.relative),
-    role: 'unknown',
+    role: framework ? 'api' : 'unknown',
     runtime: 'jvm',
+    ...(framework ? { framework } : {}),
   });
   addCommand(commands, detected(candidate, 'build', 'mvn', ['package']));
   addCommand(commands, detected(candidate, 'unit', 'mvn', ['test']));
@@ -502,30 +528,30 @@ function parseSingleCommand(script: string): Pick<DetectedCommand, 'bin' | 'args
   if (!trimmed || COMPOUND_SHELL.test(trimmed)) return undefined;
   const tokens: string[] = [];
   let current = '';
+  let tokenStarted = false;
   let quote: '"' | "'" | undefined;
   for (let index = 0; index < trimmed.length; index += 1) {
     const character = trimmed[index] as string;
     if (quote) {
       if (character === quote) quote = undefined;
-      else if (character === '\\' && quote === '"') {
-        index += 1;
-        if (index >= trimmed.length) return undefined;
-        current += trimmed[index];
-      } else current += character;
-    } else if (character === '"' || character === "'") quote = character;
+      else current += character;
+    } else if (character === '"' || character === "'") {
+      quote = character;
+      tokenStarted = true;
+    }
     else if (/\s/.test(character)) {
-      if (current) {
+      if (tokenStarted) {
         tokens.push(current);
         current = '';
+        tokenStarted = false;
       }
-    } else if (character === '\\') {
-      index += 1;
-      if (index >= trimmed.length) return undefined;
-      current += trimmed[index];
-    } else current += character;
+    } else {
+      current += character;
+      tokenStarted = true;
+    }
   }
   if (quote) return undefined;
-  if (current) tokens.push(current);
+  if (tokenStarted) tokens.push(current);
   const [bin, ...args] = tokens;
   if (!bin || bin.startsWith('-') || bin.includes('/') || bin.includes('\\')) return undefined;
   if (SHELL_LAUNCHERS.has(bin.toLowerCase()) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(bin)) return undefined;
@@ -540,10 +566,6 @@ function recordOfStrings(value: unknown): Record<string, string> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function hasUnclosedTomlHeader(contents: string): boolean {
-  return contents.split(/\r?\n/).some((line) => line.trim().startsWith('[') && !line.includes(']'));
 }
 
 function malformedGap(gaps: RepositoryScanGap[], relativePath: string): void {
@@ -586,19 +608,39 @@ function isErrno(error: unknown, code: string): boolean {
 }
 
 function compareComponents(left: RepositoryComponent, right: RepositoryComponent): number {
-  return left.root.localeCompare(right.root) || left.id.localeCompare(right.id) || left.runtime.localeCompare(right.runtime);
+  return compareCodeUnits(left.root, right.root) || compareCodeUnits(left.id, right.id) || compareCodeUnits(left.runtime, right.runtime);
 }
 
 function compareCommands(left: DetectedCommand, right: DetectedCommand): number {
-  return left.name.localeCompare(right.name) || left.cwd.localeCompare(right.cwd) || left.source.localeCompare(right.source);
+  return compareCodeUnits(left.name, right.name) || compareCodeUnits(left.cwd, right.cwd) || compareCodeUnits(left.source, right.source);
 }
 
 function compareCandidateDirectories(left: string, right: string): number {
-  return left.split('/').length - right.split('/').length || left.localeCompare(right);
+  return left.split('/').length - right.split('/').length || compareCodeUnits(left, right);
 }
 
 function deduplicateGaps(gaps: RepositoryScanGap[]): RepositoryScanGap[] {
   const unique = new Map<string, RepositoryScanGap>();
   for (const gap of gaps) unique.set(`${gap.code}\u0000${gap.detail}`, gap);
-  return [...unique.values()].sort((left, right) => left.code.localeCompare(right.code) || left.detail.localeCompare(right.detail));
+  return [...unique.values()].sort((left, right) => compareCodeUnits(left.code, right.code) || compareCodeUnits(left.detail, right.detail));
+}
+
+function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+}
+
+function detectPythonFramework(dependencies: string[]): string | undefined {
+  for (const framework of ['django', 'fastapi', 'flask']) {
+    const packageName = new RegExp(`^${framework}(?:$|[\\s<>=!~\\[])`, 'i');
+    if (dependencies.some((dependency) => packageName.test(dependency.trim()))) return framework;
+  }
+  return undefined;
 }

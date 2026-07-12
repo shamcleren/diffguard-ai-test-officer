@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -161,3 +162,75 @@ test('legacy explicit contract still requires an API or web entrypoint while hea
   assert.equal(contract.healthCheck, undefined);
   assert.equal(contract.entrypoints.api?.baseUrl, 'https://api.example.test');
 });
+
+test('legacy resolver rejects symlinks and oversized files', async (t) => {
+  const fixture = await makeFixture(t);
+  const valid = await fixture.write('valid.yaml', [
+    'app: { name: legacy, repoRoot: . }',
+    'deploy: { type: existing-service }',
+    'entrypoints: { api: { baseUrl: https://api.example.test } }',
+  ].join('\n'));
+  const linked = join(fixture.root, 'linked.yaml');
+  await symlink(valid, linked);
+  const oversized = join(fixture.root, 'oversized.yaml');
+  await writeFile(oversized, Buffer.alloc(256 * 1024 + 1, 65));
+
+  await assert.rejects(resolveDeployContract(linked), /symbolic link/);
+  await assert.rejects(resolveDeployContract(oversized), /maximum size|exceeds 262144 bytes/);
+});
+
+test('legacy resolver rejects a FIFO promptly without blocking its process', { skip: process.platform === 'win32' }, async (t) => {
+  const fixture = await makeFixture(t);
+  const fifo = join(fixture.root, 'contract.fifo');
+  await execFilePromise('mkfifo', [fifo]);
+
+  const probe = await runResolverProbe(fifo, 750);
+
+  assert.equal(probe.timedOut, false, `resolver probe timed out; stderr=${probe.stderr}`);
+  assert.equal(probe.exitCode, 0, probe.stderr);
+  assert.match(probe.stdout, /regular file/);
+});
+
+function execFilePromise(bin: string, args: string[]): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    execFile(bin, args, (error) => error ? reject(error) : resolvePromise());
+  });
+}
+
+async function runResolverProbe(path: string, timeoutMs: number): Promise<{
+  timedOut: boolean;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+}> {
+  const resolverUrl = new URL('./deployContractResolver.ts', import.meta.url).href;
+  const source = [
+    `const { resolveDeployContract } = await import(${JSON.stringify(resolverUrl)});`,
+    'try {',
+    '  await resolveDeployContract(process.argv.at(-1));',
+    '  process.exitCode = 2;',
+    '} catch (error) {',
+    '  process.stdout.write(error instanceof Error ? error.message : String(error));',
+    '}',
+  ].join('\n');
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source, path], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk: string) => { stdout += chunk; });
+  child.stderr.on('data', (chunk: string) => { stderr += chunk; });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill('SIGKILL');
+  }, timeoutMs);
+  const exitCode = await new Promise<number | null>((resolvePromise, reject) => {
+    child.once('error', reject);
+    child.once('close', (code) => resolvePromise(code));
+  });
+  clearTimeout(timer);
+  return { timedOut, exitCode, stdout, stderr };
+}
