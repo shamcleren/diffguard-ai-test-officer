@@ -8,8 +8,10 @@ import type { ChangeAnalysis } from '../types.js';
 import {
   PR_1684_ANALYSIS,
   PR_1684_CONTEXT,
+  PR_1684_QUERY_ENDPOINT,
   PR_1684_RUNTIME_PLAN,
   PR_1684_SCAN,
+  PR_1684_WEB_BASE_URL,
 } from './fixtures/pr1684.js';
 import { PLANNER_PROMPT_LIMITS, planGenericTests } from './genericTestPlanPlanner.js';
 import type { TestPlan, TestPlanItem } from './testPlan.js';
@@ -99,7 +101,7 @@ test('plans dedicated recall-channel coverage for PR 1684', async () => {
   const runtime = new SequenceRuntime([PR_1684_RUNTIME_PLAN]);
   const plan = await planGenericTests({
     context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
-    runtime, browserMock: 'allow',
+    runtime, browserMock: 'allow', webBaseUrl: PR_1684_WEB_BASE_URL,
   });
 
   const text = plan.items.map((item) => `${item.title} ${item.oracle}`).join('\n');
@@ -119,6 +121,58 @@ test('plans dedicated recall-channel coverage for PR 1684', async () => {
   assert.ok(prompt.riskHints?.some((hint) => /UI state/.test(hint)));
   assert.ok(prompt.riskHints?.some((hint) => /request payload/.test(hint)));
   assert.ok(prompt.riskHints?.some((hint) => /type contract/.test(hint)));
+  assert.equal(PR_1684_CONTEXT.source?.title, 'feat: 知识库前端支持 recall_channels 多选召回通道（BM25 词法） --story=135931166');
+  assert.equal(PR_1684_CONTEXT.source?.baseRef, 'develop');
+  assert.equal(PR_1684_CONTEXT.source?.baseSha, 'cc3b276153f41131a0721476226520f4293f230d');
+  assert.equal(PR_1684_CONTEXT.source?.headRef, 'dev/1070093903135931166-kb-frontend-bm25');
+  assert.equal(PR_1684_CONTEXT.source?.headSha, '7fa9be41159280bbd2d63b3a93dc4d2bbd031df4');
+  assert.equal(PR_1684_CONTEXT.changedPaths.length, 18);
+  assert.match(PR_1684_CONTEXT.diffText, /语义检索|BM25 词法/);
+  assert.match(PR_1684_CONTEXT.diffText, /rrf_weights|query_function/);
+  assert.equal(PR_1684_QUERY_ENDPOINT, '/api/proxy/bkaidev/resource/knowledgebase/v1/knowledgebase/query/');
+  assert.match(PR_1684_CONTEXT.diffText, /\/agent-develop\/knowledgebase-search/);
+  assert.match(PR_1684_CONTEXT.diffText, /\/api\/proxy\/bkaidev\/resource\/knowledgebase\/v1\/knowledgebase\/query\//);
+
+  const recallItems = plan.items.filter((item) => item.source.startsWith('requirement:recall-'));
+  assert.equal(recallItems.length, 5);
+  assert.equal(new Set(recallItems.map((item) => item.id)).size, 5);
+  for (const item of recallItems) {
+    assert.equal(item.action.kind, 'browser');
+    assert.equal(item.risk.level, 'high');
+    assert.ok(item.evidence.some((entry) => entry === 'browser-dom' || entry === 'browser-request'));
+  }
+  const actions = Object.fromEntries(recallItems.map((item) => [item.source, item.action]));
+  const last = actions['requirement:recall-last-channel'];
+  assert.ok(last?.kind === 'browser' && last.steps.some((step) => step.op === 'click')
+    && last.steps.some((step) => step.op === 'assertText' && /语义检索/.test(step.value)));
+  const states = actions['requirement:recall-state-modes'];
+  assert.ok(states?.kind === 'browser' && states.steps.filter((step) => step.op === 'click').length >= 3);
+  assert.ok(states?.kind === 'browser' && states.steps.filter((step) => step.op === 'assertText').length >= 3);
+  const payloadAction = actions['requirement:recall-payload-mapping'];
+  assert.deepEqual(payloadAction?.kind === 'browser'
+    ? payloadAction.steps.filter((step) => step.op === 'assertRequestJson').map((step) => step.path).sort()
+    : [], ['/query_function', '/recall_channels']);
+  const rrf = actions['requirement:recall-rrf-weights'];
+  assert.ok(rrf?.kind === 'browser' && rrf.steps.filter((step) => step.op === 'fill').length >= 2);
+  assert.ok(rrf?.kind === 'browser' && rrf.steps.some((step) => step.op === 'assertVisible') && rrf.steps.some((step) => step.op === 'assertHidden'));
+  const summary = actions['requirement:recall-result-summary'];
+  assert.ok(summary?.kind === 'browser' && summary.steps.some((step) => step.op === 'click') && summary.steps.some((step) => step.op === 'assertText'));
+
+  const contract = (JSON.parse(runtime.calls[0]?.userPrompt ?? '{}') as { outputContract?: Record<string, unknown> }).outputContract as {
+    $schema?: string; type?: string; additionalProperties?: boolean;
+    properties?: { items?: { items?: { properties?: { action?: { oneOf?: unknown[]; discriminator?: unknown } } } } };
+    $defs?: { browserStep?: { oneOf?: unknown[] }; generatedArtifact?: { required?: string[]; additionalProperties?: boolean } };
+    required?: string[];
+  };
+  assert.match(contract.$schema ?? '', /json-schema/);
+  assert.equal(contract.type, 'object');
+  assert.equal(contract.additionalProperties, false);
+  assert.equal(contract.properties?.items?.items?.properties?.action?.oneOf?.length, 4);
+  assert.ok(contract.properties?.items?.items?.properties?.action?.discriminator);
+  assert.ok((contract.$defs?.browserStep?.oneOf?.length ?? 0) >= 7);
+  assert.equal(contract.$defs?.generatedArtifact?.additionalProperties, false);
+  assert.ok(contract.$defs?.generatedArtifact?.required?.includes('relativePath'));
+  assert.deepEqual(contract.required, ['version', 'items', 'generatedArtifacts', 'gaps']);
 });
 
 test('keeps safe deterministic native coverage and discloses skipped package-manager commands', async () => {
@@ -143,6 +197,7 @@ test('repairs malformed output exactly once and keeps deterministic baseline aut
   ]);
   const plan = await planGenericTests({
     context: BASE_CONTEXT, scan: BASE_SCAN, changeAnalysis: BASE_ANALYSIS, runtime, browserMock: 'allow',
+    webBaseUrl: 'http://127.0.0.1:3000',
   });
 
   assert.equal(runtime.calls.length, 2);
@@ -182,6 +237,7 @@ test('repairs route mocks denied by policy instead of silently accepting them', 
   const runtime = new SequenceRuntime([mocked, emptyRuntimePlan()]);
   const plan = await planGenericTests({
     context: BASE_CONTEXT, scan: BASE_SCAN, changeAnalysis: BASE_ANALYSIS, runtime, browserMock: 'deny',
+    webBaseUrl: 'http://127.0.0.1:3000',
   });
   assert.equal(runtime.calls.length, 2);
   assert.ok(plan.items.every((entry) => entry.action.kind !== 'browser' || entry.action.routeMocks.length === 0));
@@ -204,8 +260,8 @@ test('bounds and redacts prompts, runtime additions, duplicate IDs, and repair d
   const first = new SequenceRuntime([planValue]);
   const second = new SequenceRuntime([planValue]);
 
-  const left = await planGenericTests({ context, scan: BASE_SCAN, changeAnalysis: BASE_ANALYSIS, runtime: first, browserMock: 'allow' });
-  const right = await planGenericTests({ context, scan: BASE_SCAN, changeAnalysis: BASE_ANALYSIS, runtime: second, browserMock: 'allow' });
+  const left = await planGenericTests({ context, scan: BASE_SCAN, changeAnalysis: BASE_ANALYSIS, runtime: first, browserMock: 'allow', webBaseUrl: 'http://127.0.0.1:3000' });
+  const right = await planGenericTests({ context, scan: BASE_SCAN, changeAnalysis: BASE_ANALYSIS, runtime: second, browserMock: 'allow', webBaseUrl: 'http://127.0.0.1:3000' });
 
   assert.deepEqual(left, right);
   assert.ok(left.items.length <= 3 + 20);
@@ -227,7 +283,7 @@ test('bounds and redacts prompts, runtime additions, duplicate IDs, and repair d
   const crowdedRuntime = new SequenceRuntime([planValue]);
   const crowded = await planGenericTests({
     context: BASE_CONTEXT, scan: crowdedScan, changeAnalysis: BASE_ANALYSIS,
-    runtime: crowdedRuntime, browserMock: 'allow',
+    runtime: crowdedRuntime, browserMock: 'allow', webBaseUrl: 'http://127.0.0.1:3000',
   });
   assert.equal(crowded.items.length, 50);
   assert.ok(crowded.gaps.some((gap) => gap.code === 'deterministic-baseline-truncated'));
@@ -238,9 +294,84 @@ test('uses a blocking gap when semantic high-risk requirements lack executable r
   const runtime = new SequenceRuntime([emptyRuntimePlan()]);
   const plan = await planGenericTests({
     context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
-    runtime, browserMock: 'allow',
+    runtime, browserMock: 'allow', webBaseUrl: PR_1684_WEB_BASE_URL,
   });
 
   assert.ok(plan.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
   assert.ok(!plan.items.some((item) => /recall_channels|RRF|最后一个/.test(`${item.title} ${item.oracle}`)));
+});
+
+test('does not accept keyword-rich but non-executable recall claims or untrusted browser origins', async () => {
+  const claims = [
+    ['recall-last-channel', '最后一个不可取消', '最后一个不可取消'],
+    ['recall-state-modes', 'dense-only bm25-only mixed', 'dense-only bm25-only mixed'],
+    ['recall-payload-mapping', 'recall_channels query_function', 'recall_channels query_function'],
+    ['recall-rrf-weights', 'RRF mixed 互补 100%', 'RRF mixed 互补 100%'],
+    ['recall-result-summary', '结果摘要匹配选择通道', '结果摘要匹配选择通道'],
+  ] as const;
+  const shallow = {
+    version: 1 as const,
+    items: claims.map(([requirement, title, oracle], index) => ({
+      ...browserItem(`RECALL-CLAIM-${index}`, title, oracle),
+      risk: { level: 'high' as const, reason: 'Claimed high-risk coverage without executable steps.' },
+      source: `requirement:${requirement}`,
+      evidence: ['browser-dom' as const, 'browser-request' as const],
+    })),
+    generatedArtifacts: [], gaps: [],
+  };
+  const claimed = new SequenceRuntime([shallow, shallow]);
+  const fallback = await planGenericTests({
+    context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
+    runtime: claimed, browserMock: 'allow', webBaseUrl: PR_1684_WEB_BASE_URL,
+  });
+  assert.equal(claimed.calls.length, 2);
+  assert.ok(fallback.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
+  assert.ok(fallback.items.every((item) => item.action.kind === 'native'));
+
+  const untrusted = new SequenceRuntime([PR_1684_RUNTIME_PLAN, PR_1684_RUNTIME_PLAN]);
+  const noOrigin = await planGenericTests({
+    context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
+    runtime: untrusted, browserMock: 'allow',
+  });
+  assert.ok(noOrigin.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
+
+  const mediumUntrusted = new SequenceRuntime([emptyRuntimePlan(), emptyRuntimePlan()]);
+  const mediumNoOrigin = await planGenericTests({
+    context: BASE_CONTEXT, scan: BASE_SCAN, changeAnalysis: BASE_ANALYSIS,
+    runtime: mediumUntrusted, browserMock: 'allow',
+  });
+  assert.ok(mediumNoOrigin.gaps.some((gap) => gap.code === 'trusted-browser-origin-missing' && gap.severity === 'blocking'));
+});
+
+test('blocks generic high-risk runtime gaps and repairs wrapped provider validation errors once', async () => {
+  const highAnalysis: ChangeAnalysis = {
+    ...BASE_ANALYSIS, riskLevel: 'high', riskReasons: ['Authorization behavior changed.'],
+  };
+  const unavailable = new SequenceRuntime([new Error('offline')]);
+  const fallback = await planGenericTests({
+    context: BASE_CONTEXT, scan: BASE_SCAN, changeAnalysis: highAnalysis, runtime: unavailable, browserMock: 'deny',
+  });
+  assert.ok(fallback.gaps.some((gap) => gap.code === 'agent-runtime-failed' && gap.severity === 'blocking'));
+  const uncovered = new SequenceRuntime([emptyRuntimePlan(), emptyRuntimePlan()]);
+  const uncoveredPlan = await planGenericTests({
+    context: BASE_CONTEXT, scan: BASE_SCAN, changeAnalysis: highAnalysis,
+    runtime: uncovered, browserMock: 'allow', webBaseUrl: 'http://127.0.0.1:3000',
+  });
+  assert.equal(uncovered.calls.length, 2);
+  assert.ok(uncoveredPlan.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
+
+  const wrapped = new SequenceRuntime([
+    new Error('OpenAI-compatible API task test-planning failed: response was not valid schema JSON'),
+    emptyRuntimePlan(),
+  ]);
+  const repaired = await planGenericTests({
+    context: BASE_CONTEXT, scan: BASE_SCAN, changeAnalysis: BASE_ANALYSIS,
+    runtime: wrapped, browserMock: 'allow', webBaseUrl: 'http://127.0.0.1:3000',
+  });
+  assert.equal(wrapped.calls.length, 2);
+  assert.equal(wrapped.calls[1]?.task, 'test-planning-repair');
+  assert.ok(repaired.items.some((item) => item.id === 'BROWSER-SMOKE'));
+  const repair = JSON.parse(wrapped.calls[1]?.userPrompt ?? '{}') as { errors?: string[]; outputContract?: { $schema?: string } };
+  assert.ok(repair.errors?.some((issue) => /^<root>|^\$/.test(issue)));
+  assert.match(repair.outputContract?.$schema ?? '', /json-schema/);
 });

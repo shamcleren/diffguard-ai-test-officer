@@ -7,6 +7,7 @@ import { createDiagnosticSanitizer } from '../runtime/diagnosticSanitizer.js';
 import type { RepositoryScan } from '../scanners/repositoryScanner.js';
 import type { ChangeAnalysis } from '../types.js';
 import { TEST_PLAN_LIMITS, TEST_PLAN_SCHEMA, type TestPlan, type TestPlanItem } from './testPlan.js';
+import { TEST_PLAN_JSON_SCHEMA } from './testPlanJsonSchema.js';
 
 export const PLANNER_PROMPT_LIMITS = Object.freeze({
   totalBytes: 64 * 1024,
@@ -30,12 +31,14 @@ export interface PlanGenericTestsInput {
   changeAnalysis: ChangeAnalysis;
   runtime: AgentRuntime;
   browserMock: 'allow' | 'deny';
+  /** Trusted browser harness base URL; the runtime may not invent another origin. */
+  webBaseUrl?: string;
 }
 
 interface RiskRequirement {
   id: string;
   text: string;
-  matches: (text: string) => boolean;
+  matches: (item: TestPlanItem, trustedBrowserBaseUrl: string | undefined) => boolean;
 }
 
 interface PlanningPromptPayload {
@@ -65,52 +68,102 @@ interface PlanningPromptPayload {
   riskHints: string[];
   highRiskRequirements: Array<{ id: string; text: string }>;
   deterministicBaseline: TestPlanItem[];
-  outputContract: typeof TEST_PLAN_JSON_CONTRACT;
+  outputContract: typeof TEST_PLAN_JSON_SCHEMA;
 }
-
-const TEST_PLAN_JSON_CONTRACT = Object.freeze({
-  type: 'object',
-  required: ['version', 'items', 'generatedArtifacts', 'gaps'],
-  additionalProperties: false,
-  properties: {
-    version: { const: 1 },
-    items: {
-      type: 'array', maxItems: TEST_PLAN_LIMITS.items,
-      itemRequired: ['id', 'title', 'comparison', 'risk', 'source', 'oracle', 'evidence', 'timeoutMs', 'action'],
-      actionKinds: ['native', 'http', 'browser', 'mock'],
-    },
-    generatedArtifacts: { type: 'array', maxItems: TEST_PLAN_LIMITS.generatedArtifacts },
-    gaps: { type: 'array', maxItems: 100, severity: ['blocking', 'warning'] },
-  },
-});
 
 const RECALL_REQUIREMENTS: readonly RiskRequirement[] = Object.freeze([
   {
     id: 'recall-last-channel',
     text: 'Verify that at least one recall channel remains selected and the last selected channel cannot be removed.',
-    matches: (text) => /(?:最后一个[^\n]{0,80}不可取消|last[^\n]{0,80}(?:cannot|must not)[^\n]{0,40}(?:remove|cancel|deselect))/i.test(text),
+    matches: (item, trusted) => matchesRecallBrowserItem(item, 'recall-last-channel', trusted, (steps) => {
+      let lastClickIndex = -1;
+      for (let index = steps.length - 1; index >= 0; index -= 1) {
+        if (steps[index]?.op === 'click') { lastClickIndex = index; break; }
+      }
+      const lastClick = steps[lastClickIndex];
+      if (lastClick?.op !== 'click') return false;
+      return steps.slice(lastClickIndex + 1).some((step) => (step.op === 'assertHidden'
+        && /(?:取消|remove|deselect|cancel)/i.test(step.locator.value)
+        && step.locator.value.includes(lastClick.locator.value))
+        || (step.op === 'assertText' && step.value.includes(lastClick.locator.value)));
+    }) && /(?:最后一个[^\n]{0,80}不可取消|last[^\n]{0,80}(?:cannot|must not)[^\n]{0,40}(?:remove|cancel|deselect))/i.test(item.oracle),
   },
   {
     id: 'recall-state-modes',
     text: 'Verify dense-only, bm25-only, and mixed recall-channel states are independently reachable.',
-    matches: (text) => /dense[- ]?only/i.test(text) && /bm25[- ]?only/i.test(text) && /mixed/i.test(text),
+    matches: (item, trusted) => matchesRecallBrowserItem(item, 'recall-state-modes', trusted, (steps) => {
+      const assertions = steps.filter((step) => step.op === 'assertText').map((step) => step.value.toLowerCase());
+      const denseOnly = assertions.some((value) => /(?:dense|语义检索)/.test(value) && !/(?:bm25|词法)/.test(value));
+      const bm25Only = assertions.some((value) => /(?:bm25|词法)/.test(value) && !/(?:dense|语义检索)/.test(value));
+      const mixed = assertions.some((value) => /(?:dense|语义检索)/.test(value) && /(?:bm25|词法)/.test(value));
+      return steps.filter((step) => step.op === 'click').length >= 3 && denseOnly && bm25Only && mixed;
+    }) && /dense[- ]?only/i.test(item.oracle) && /bm25[- ]?only/i.test(item.oracle) && /mixed/i.test(item.oracle),
   },
   {
     id: 'recall-payload-mapping',
     text: 'Verify request payload recall_channels and its compatibility mapping to query_function.',
-    matches: (text) => /recall_channels/i.test(text) && /query_function/i.test(text),
+    matches: (item, trusted) => matchesRecallBrowserItem(item, 'recall-payload-mapping', trusted, (steps) => {
+      const assertions = steps.filter((step) => step.op === 'assertRequestJson');
+      const recall = assertions.find((step) => step.path === '/recall_channels');
+      const query = assertions.find((step) => step.path === '/query_function');
+      return Boolean(recall && query
+        && Array.isArray(recall.equals) && recall.equals.length > 0
+        && typeof query.equals === 'string' && query.equals.trim().length > 0);
+    }, 'browser-request') && /recall_channels/i.test(item.oracle) && /query_function/i.test(item.oracle),
   },
   {
     id: 'recall-rrf-weights',
     text: 'Verify RRF is exposed only for mixed recall and dense/bm25 weights complement to 100%.',
-    matches: (text) => /rrf/i.test(text) && /mixed/i.test(text) && /(?:100\s*%|100 percent|总和[^\n]{0,20}100|互补)/i.test(text),
+    matches: (item, trusted) => matchesRecallBrowserItem(item, 'recall-rrf-weights', trusted, (steps) => {
+      const visibleIndex = steps.findIndex((step) => step.op === 'assertVisible' && /rrf/i.test(step.locator.value));
+      const hiddenIndex = steps.findIndex((step, index) => index > visibleIndex && step.op === 'assertHidden' && /rrf/i.test(step.locator.value));
+      const clicks = steps.flatMap((step, index) => step.op === 'click' ? [index] : []);
+      const fills = steps.filter((step, index) => index > visibleIndex && index < hiddenIndex
+        && step.op === 'fill' && /rrf/i.test(step.locator.value));
+      const semantic = steps.flatMap((step) => step.op === 'assertText' && /(?:语义|dense)/i.test(step.locator.value)
+        ? [parsePercent(step.value)] : []).filter((value): value is number => value !== undefined);
+      const bm25 = steps.flatMap((step) => step.op === 'assertText' && /(?:bm25|词法)/i.test(step.locator.value)
+        ? [parsePercent(step.value)] : []).filter((value): value is number => value !== undefined);
+      return visibleIndex > 0 && hiddenIndex > visibleIndex
+        && clicks.some((index) => index < visibleIndex) && clicks.some((index) => index > visibleIndex && index < hiddenIndex)
+        && fills.length >= 1
+        && semantic.some((left) => bm25.some((right) => left + right === 100));
+    }) && /rrf/i.test(item.oracle) && /mixed/i.test(item.oracle) && /(?:100\s*%|总和[^\n]{0,20}100|互补)/i.test(item.oracle),
   },
   {
     id: 'recall-result-summary',
     text: 'Verify the result summary matches the selected recall channels.',
-    matches: (text) => /(?:结果摘要|result summary)/i.test(text) && /(?:选择|selected|channel|通道)/i.test(text),
+    matches: (item, trusted) => matchesRecallBrowserItem(item, 'recall-result-summary', trusted, (steps) => {
+      const clickIndex = steps.findIndex((step) => step.op === 'click');
+      return clickIndex >= 0 && steps.slice(clickIndex + 1).some((step) => step.op === 'assertText'
+        && /(?:语义|dense|bm25|词法)/i.test(step.value));
+    }) && /(?:结果摘要|result summary)/i.test(item.oracle) && /(?:选择|selected|channel|通道)/i.test(item.oracle),
   },
 ]);
+
+function matchesRecallBrowserItem(
+  item: TestPlanItem,
+  requirementId: string,
+  trustedBrowserBaseUrl: string | undefined,
+  matchesSteps: (steps: Extract<TestPlanItem['action'], { kind: 'browser' }>['steps']) => boolean,
+  requiredEvidence = 'browser-dom',
+): boolean {
+  return item.source === `requirement:${requirementId}`
+    && item.risk.level === 'high'
+    && item.action.kind === 'browser'
+    && isTrustedBrowserBaseUrl(item.action.baseUrl, trustedBrowserBaseUrl)
+    && item.evidence.some((entry) => evidenceKind(entry) === requiredEvidence)
+    && matchesSteps(item.action.steps);
+}
+
+function evidenceKind(entry: TestPlanItem['evidence'][number]): string {
+  return typeof entry === 'string' ? entry : entry.kind;
+}
+
+function parsePercent(value: string): number | undefined {
+  const match = value.match(/(?:^|\D)(100|[0-9]{1,2})\s*%/);
+  return match ? Number(match[1]) : undefined;
+}
 
 class CandidateValidationError extends Error {
   constructor(readonly issues: string[], readonly candidate?: TestPlan) {
@@ -123,7 +176,8 @@ export async function planGenericTests(input: PlanGenericTestsInput): Promise<Te
   const sanitizer = createDiagnosticSanitizer(process.env, PLANNER_PROMPT_LIMITS.totalBytes);
   const { baseline, gaps: baselineGaps } = buildDeterministicBaseline(input.scan, input.changeAnalysis);
   const requirements = deriveRiskRequirements(input.context, input.changeAnalysis);
-  const planningPrompt = await buildPlanningPrompt(input, baseline, requirements, sanitizer);
+  const trustedBrowserBaseUrl = normalizeTrustedBrowserBaseUrl(input.webBaseUrl ?? input.scan.entrypoints.web);
+  const planningPrompt = await buildPlanningPrompt(input, baseline, requirements, trustedBrowserBaseUrl, sanitizer);
 
   let candidate: TestPlan | undefined;
   let firstFailure: unknown;
@@ -134,14 +188,17 @@ export async function planGenericTests(input: PlanGenericTestsInput): Promise<Te
       userPrompt: planningPrompt.userPrompt,
       schema: TEST_PLAN_SCHEMA,
     });
-    validateCandidateSemantics(candidate, requirements, input.browserMock);
+    validateCandidateSemantics(candidate, requirements, input.browserMock, trustedBrowserBaseUrl);
   } catch (error) {
     firstFailure = error;
   }
 
   if (!candidate || firstFailure) {
     if (!isRepairableFailure(firstFailure)) {
-      return handleRuntimeFailure(input.runtime, baseline, baselineGaps, requirements);
+      return handleRuntimeFailure(
+        input.runtime, baseline, baselineGaps, requirements, input.changeAnalysis.riskLevel,
+        hasUntrustedBrowserCandidate(candidate, trustedBrowserBaseUrl),
+      );
     }
     try {
       const repairPrompt = buildRepairPrompt(firstFailure, candidate, input.browserMock, sanitizer);
@@ -151,16 +208,19 @@ export async function planGenericTests(input: PlanGenericTestsInput): Promise<Te
         userPrompt: repairPrompt,
         schema: TEST_PLAN_SCHEMA,
       });
-      validateCandidateSemantics(candidate, requirements, input.browserMock);
+      validateCandidateSemantics(candidate, requirements, input.browserMock, trustedBrowserBaseUrl);
     } catch {
-      return handleRuntimeFailure(input.runtime, baseline, baselineGaps, requirements);
+      return handleRuntimeFailure(
+        input.runtime, baseline, baselineGaps, requirements, input.changeAnalysis.riskLevel,
+        hasUntrustedBrowserCandidate(candidate, trustedBrowserBaseUrl),
+      );
     }
   }
 
-  const merged = mergePlans(baseline, baselineGaps, candidate, requirements, sanitizer);
-  const missing = missingRequirementIds(merged.items, requirements);
+  const merged = mergePlans(baseline, baselineGaps, candidate, requirements, trustedBrowserBaseUrl, sanitizer);
+  const missing = missingRequirementIds(merged.items, requirements, trustedBrowserBaseUrl);
   if (missing.length > 0) {
-    return handleRuntimeFailure(input.runtime, baseline, baselineGaps, requirements);
+    return handleRuntimeFailure(input.runtime, baseline, baselineGaps, requirements, input.changeAnalysis.riskLevel);
   }
   return TEST_PLAN_SCHEMA.parse(merged);
 }
@@ -308,15 +368,20 @@ function deriveRiskRequirements(context: CollectedContext, analysis: ChangeAnaly
     ...analysis.impactedJourneys,
   ].join('\n').toLowerCase();
   const signals = ['recall_channels', 'dense', 'bm25', 'rrf'].filter((term) => semanticText.includes(term));
-  return signals.length >= 2 && (signals.includes('recall_channels') || signals.includes('rrf'))
-    ? RECALL_REQUIREMENTS
-    : [];
+  if (signals.length >= 2 && (signals.includes('recall_channels') || signals.includes('rrf'))) return RECALL_REQUIREMENTS;
+  if (analysis.riskLevel !== 'high') return [];
+  return [{
+    id: 'generic-high-risk',
+    text: 'Provide at least one dedicated high-risk executable check with machine evidence for the detected change.',
+    matches: (item, trusted) => item.risk.level === 'high' && isExecutableItem(item, trusted),
+  }];
 }
 
 function validateCandidateSemantics(
   candidate: TestPlan,
   requirements: readonly RiskRequirement[],
   browserMock: 'allow' | 'deny',
+  trustedBrowserBaseUrl: string | undefined,
 ): void {
   const issues: string[] = [];
   if (candidate.items.some((item) => /^M-00[1-6]$/.test(item.id))) issues.push('items.id: demo-only IDs are forbidden');
@@ -326,23 +391,74 @@ function validateCandidateSemantics(
   if (candidate.items.some((item) => item.action.kind !== 'native' && item.comparison !== 'head-only')) {
     issues.push('items.comparison: feature HTTP/browser/mock actions must be head-only');
   }
-  for (const id of missingRequirementIds(candidate.items, requirements)) {
+  for (const item of candidate.items) {
+    if (item.action.kind === 'browser' && !isTrustedBrowserBaseUrl(item.action.baseUrl, trustedBrowserBaseUrl)) {
+      issues.push(`items.${item.id}.action.baseUrl: browser base URL is not a trusted runtime origin`);
+    }
+  }
+  for (const id of missingRequirementIds(candidate.items, requirements, trustedBrowserBaseUrl)) {
     issues.push(`requirements.${id}: executable high-risk coverage is missing`);
   }
   if (issues.length > 0) throw new CandidateValidationError(issues, candidate);
 }
 
-function missingRequirementIds(items: readonly TestPlanItem[], requirements: readonly RiskRequirement[]): string[] {
-  return requirements.filter((requirement) => !items.some((item) => {
-    const text = `${item.title}\n${item.oracle}\n${item.source}`;
-    return item.risk.level === 'high' && item.evidence.length > 0 && requirement.matches(text);
-  })).map((requirement) => requirement.id);
+function missingRequirementIds(
+  items: readonly TestPlanItem[],
+  requirements: readonly RiskRequirement[],
+  trustedBrowserBaseUrl: string | undefined,
+): string[] {
+  const used = new Set<number>();
+  const missing: string[] = [];
+  for (const requirement of requirements) {
+    const index = items.findIndex((item, itemIndex) => !used.has(itemIndex) && requirement.matches(item, trustedBrowserBaseUrl));
+    if (index < 0) missing.push(requirement.id);
+    else used.add(index);
+  }
+  return missing;
+}
+
+function isExecutableItem(item: TestPlanItem, trustedBrowserBaseUrl: string | undefined): boolean {
+  if (item.evidence.length === 0) return false;
+  switch (item.action.kind) {
+    case 'native':
+      return item.evidence.some((entry) => ['native-exit', 'process-exit'].includes(evidenceKind(entry)));
+    case 'http':
+      return item.action.assertions.length > 0
+        && item.evidence.some((entry) => ['http-status', 'http-json', 'http-response'].includes(evidenceKind(entry)));
+    case 'browser':
+      return isTrustedBrowserBaseUrl(item.action.baseUrl, trustedBrowserBaseUrl)
+        && item.action.steps.some((step) => step.op.startsWith('assert'))
+        && item.evidence.some((entry) => evidenceKind(entry).startsWith('browser-'));
+    case 'mock':
+      return item.evidence.some((entry) => evidenceKind(entry).startsWith('mock-'));
+  }
+}
+
+function normalizeTrustedBrowserBaseUrl(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error('Trusted browser base URL must be an absolute HTTP(S) URL.'); }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error('Trusted browser base URL must be a credential-free HTTP(S) URL.');
+  }
+  return url.href.replace(/\/$/, '');
+}
+
+function isTrustedBrowserBaseUrl(candidate: string, trusted: string | undefined): boolean {
+  if (!trusted) return false;
+  try { return normalizeTrustedBrowserBaseUrl(candidate) === trusted; } catch { return false; }
+}
+
+function hasUntrustedBrowserCandidate(candidate: TestPlan | undefined, trusted: string | undefined): boolean {
+  return Boolean(candidate?.items.some((item) => item.action.kind === 'browser'
+    && !isTrustedBrowserBaseUrl(item.action.baseUrl, trusted)));
 }
 
 async function buildPlanningPrompt(
   input: PlanGenericTestsInput,
   baseline: readonly TestPlanItem[],
   requirements: readonly RiskRequirement[],
+  trustedBrowserBaseUrl: string | undefined,
   sanitizer: ReturnType<typeof createDiagnosticSanitizer>,
 ): Promise<{ systemPrompt: string; userPrompt: string }> {
   let promptTemplate: string;
@@ -355,6 +471,7 @@ async function buildPlanningPrompt(
   const payload = {
     policy: {
       browserMock: input.browserMock,
+      trustedBrowserBaseUrl: trustedBrowserBaseUrl ?? null,
       sourceMutation: 'forbidden', shell: 'forbidden', commit: 'forbidden', push: 'forbidden',
       runtimeAdditions: PLANNER_PROMPT_LIMITS.runtimeAdditions,
     },
@@ -367,7 +484,7 @@ async function buildPlanningPrompt(
     riskHints: deriveGenericRiskHints(input.context),
     highRiskRequirements: requirements.map(({ id, text }) => ({ id, text })),
     deterministicBaseline: sanitizeBaseline(baseline, sanitizer),
-    outputContract: TEST_PLAN_JSON_CONTRACT,
+    outputContract: TEST_PLAN_JSON_SCHEMA,
   };
   const promptBudget = Math.max(1, PLANNER_PROMPT_LIMITS.totalBytes - Buffer.byteLength(systemPrompt, 'utf8'));
   return {
@@ -565,8 +682,11 @@ function buildRepairPrompt(
   const issues = failure instanceof CandidateValidationError
     ? failure.issues
     : failure instanceof z.ZodError
-      ? failure.issues.map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.code}`)
-      : ['<root>: schema or canonical TestPlan validation failed'];
+      ? failure.issues.map((issue) => {
+        const expected = 'expected' in issue && typeof issue.expected === 'string' ? ` expected=${issue.expected}` : '';
+        return `${issue.path.length ? `$.${issue.path.join('.')}` : '$'}: code=${issue.code}${expected}`;
+      })
+      : ['$: code=invalid_schema_or_canonical_test_plan'];
   let previous = '<unavailable: runtime rejected output before returning bounded structured data>';
   const prior = candidate ?? (failure instanceof CandidateValidationError ? failure.candidate : undefined);
   if (prior) {
@@ -581,7 +701,7 @@ function buildRepairPrompt(
     browserMock,
     errors: issues.slice(0, PLANNER_PROMPT_LIMITS.repairIssues).map((issue) => clipText(issue, 512, sanitizer)),
     previousOutput: sanitizer.sanitize(previous),
-    outputContract: TEST_PLAN_JSON_CONTRACT,
+    outputContract: TEST_PLAN_JSON_SCHEMA,
   }), PLANNER_PROMPT_LIMITS.totalBytes);
 }
 
@@ -595,6 +715,8 @@ function handleRuntimeFailure(
   baseline: readonly TestPlanItem[],
   baselineGaps: readonly TestPlan['gaps'][number][],
   requirements: readonly RiskRequirement[],
+  riskLevel: ChangeAnalysis['riskLevel'],
+  browserOriginMissing = false,
 ): TestPlan {
   if (runtime.required) throw new Error('Required agent runtime could not produce a valid test plan.');
   if (baseline.length === 0) throw new Error('No approved deterministic test command is available and the optional agent runtime failed.');
@@ -603,12 +725,17 @@ function handleRuntimeFailure(
     {
       code: 'agent-runtime-failed',
       detail: 'The optional agent runtime did not produce a valid bounded test plan; only deterministic repository checks remain.',
-      severity: requirements.length > 0 ? 'blocking' : 'warning',
+      severity: requirements.length > 0 || riskLevel === 'high' || browserOriginMissing ? 'blocking' : 'warning',
     },
   ];
   if (requirements.length > 0) gaps.push({
     code: 'high-risk-coverage-missing',
     detail: `Executable runtime coverage is missing for ${requirements.length} detected high-risk requirement(s).`,
+    severity: 'blocking',
+  });
+  if (browserOriginMissing) gaps.push({
+    code: 'trusted-browser-origin-missing',
+    detail: 'Browser coverage was rejected because no matching trusted runtime base URL was supplied.',
     severity: 'blocking',
   });
   return TEST_PLAN_SCHEMA.parse({ version: 1, items: baseline, generatedArtifacts: [], gaps: deduplicateGaps(gaps) });
@@ -619,6 +746,7 @@ function mergePlans(
   baselineGaps: readonly TestPlan['gaps'][number][],
   runtimePlan: TestPlan,
   requirements: readonly RiskRequirement[],
+  trustedBrowserBaseUrl: string | undefined,
   sanitizer: ReturnType<typeof createDiagnosticSanitizer>,
 ): TestPlan {
   const baselineSignatures = new Set(baseline.map(requirementSignature));
@@ -634,7 +762,7 @@ function mergePlans(
   const prioritized: TestPlanItem[] = [];
   const selected = new Set<TestPlanItem>();
   for (const requirement of requirements) {
-    const match = deduplicated.find((item) => requirement.matches(`${item.title}\n${item.oracle}\n${item.source}`));
+    const match = deduplicated.find((item) => requirement.matches(item, trustedBrowserBaseUrl));
     if (match && !selected.has(match)) {
       selected.add(match);
       prioritized.push(match);
