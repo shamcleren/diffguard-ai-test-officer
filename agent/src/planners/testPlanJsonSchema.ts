@@ -3,10 +3,7 @@ import { TEST_PLAN_LIMITS } from './testPlan.js';
 export const TEST_PLAN_SEMANTIC_CONTRACT = Object.freeze([
   { code: 'canonical-plain-json', description: 'Input must be lossless canonical plain JSON without accessors, custom prototypes, aliases, cycles, sparse arrays, or non-JSON values.' },
   { code: 'bounded-utf8-and-graph', description: 'The complete input is bounded by UTF-8 bytes, traversed node count, nesting depth, array length, and key byte limits before parsing.' },
-  { code: 'prototype-sensitive-keys', description: 'Object keys named __proto__, prototype, or constructor are rejected at every nesting level.' },
-  { code: 'json-pointer-prototype-segments', description: 'Decoded RFC6901 segments named __proto__, prototype, or constructor are rejected.' },
   { code: 'ordered-number-ranges', description: 'Every supplied numeric minimum must be less than or equal to its maximum.' },
-  { code: 'substantive-mock-assertions', description: 'Mock assertions must contain a body oracle, a positive minimum, or an explicit maximum.' },
   { code: 'aggregate-artifact-utf8-bytes', description: 'Generated artifact contents have per-artifact and aggregate UTF-8 byte limits.' },
 ] as const);
 
@@ -102,20 +99,31 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
     jsonPointer: {
       type: 'string',
       maxLength: 2048,
-      pattern: '^(?:/(?:[^~\\u0000-\\u001F\\u007F]|~[01]){0,256}){0,64}$',
+      pattern: '^(?:/(?:[^/~\\u0000-\\u001F\\u007F]|~[01]){0,256}){0,64}$',
+      not: { pattern: '(?:^|/)(?:__proto__|prototype|constructor)(?:/|$)' },
     },
     jsonValue: {
       anyOf: [
         { type: 'null' }, { type: 'boolean' }, { type: 'number' },
         { type: 'string', maxLength: TEST_PLAN_LIMITS.stringCharacters },
         { type: 'array', maxItems: TEST_PLAN_LIMITS.jsonCollectionItems, items: { $ref: '#/$defs/jsonValue' } },
-        { type: 'object', maxProperties: TEST_PLAN_LIMITS.jsonCollectionItems, additionalProperties: { $ref: '#/$defs/jsonValue' } },
+        {
+          type: 'object', maxProperties: TEST_PLAN_LIMITS.jsonCollectionItems,
+          propertyNames: {
+            maxLength: TEST_PLAN_LIMITS.jsonKeyCharacters,
+            not: { enum: ['__proto__', 'prototype', 'constructor'] },
+          },
+          additionalProperties: { $ref: '#/$defs/jsonValue' },
+        },
       ],
     },
     headers: {
       type: 'object', maxProperties: 64,
-      propertyNames: { pattern: '^[^\\u0000-\\u001F\\u007F:]+$' },
-      additionalProperties: { type: 'string', maxLength: 4096 },
+      propertyNames: {
+        minLength: 1, maxLength: 256, pattern: "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$",
+        not: { enum: ['__proto__', 'prototype', 'constructor'] },
+      },
+      additionalProperties: { type: 'string', maxLength: 4096, pattern: '^[^\\u0000\\r\\n]*$' },
     },
     jsonAssertion: {
       oneOf: [
@@ -182,7 +190,20 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
         }, ['min']),
         body: { type: 'array', minItems: 1, maxItems: 64, items: { $ref: '#/$defs/jsonAssertion' } },
         }, []),
-        anyOf: [{ required: ['count'] }, { required: ['body'] }],
+        anyOf: [
+          { required: ['body'] },
+          {
+            required: ['count'],
+            properties: {
+              count: {
+                anyOf: [
+                  { required: ['max'] },
+                  { required: ['min'], properties: { min: { minimum: 1 } } },
+                ],
+              },
+            },
+          },
+        ],
       },
     }, ['kind', 'journalUrl', 'request', 'assertions']),
     generatedArtifact: strictObject({

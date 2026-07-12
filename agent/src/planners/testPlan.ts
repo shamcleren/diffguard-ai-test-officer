@@ -154,7 +154,11 @@ export const BROWSER_STEP_SCHEMA = z.discriminatedUnion('op', [
   }).strict(),
 ]);
 
-const headersSchema = z.record(z.string().max(4_096)).superRefine((headers, context) => {
+const headerNameSchema = z.string().min(1).max(256)
+  .regex(/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/, 'HTTP header names must use RFC 9110 token syntax.');
+const headerValueSchema = z.string().max(4_096)
+  .regex(/^[^\u0000\r\n]*$/, 'HTTP header values must not contain NUL, CR, or LF.');
+const headersSchema = z.record(headerNameSchema, headerValueSchema).superRefine((headers, context) => {
   if (Object.keys(headers).length > 64) {
     context.addIssue({ code: z.ZodIssueCode.custom, message: 'HTTP header count limit exceeded.' });
   }

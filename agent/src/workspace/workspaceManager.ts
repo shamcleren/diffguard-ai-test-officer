@@ -14,6 +14,8 @@ export interface WorkspaceHandle {
   headDir: string;
   baseRevision?: string;
   headRevision?: string;
+  /** Exact revisions verified by WorkspaceManager for each prepared checkout. */
+  revisions: Readonly<{ base?: string; head?: string }>;
   generatedDir: string;
   baseGeneratedDir?: string;
   source: NonNullable<CollectedContext['source']>;
@@ -126,6 +128,9 @@ export class WorkspaceManager {
       repoDir: headDir,
       headDir,
       generatedDir: generated.dir,
+      // Local sources are not detached/verified by WorkspaceManager, so they do
+      // not advertise revision-bound evidence as trusted.
+      revisions: Object.freeze({}),
       source: { ...source, type: 'file', repoRoot: headDir },
       resolveGenerated: (relativePath, revision = 'head') => {
         if (revision === 'base') throw new Error('Base generated workspace is unavailable for a local source.');
@@ -219,6 +224,7 @@ export class WorkspaceManager {
         headDir,
         ...(baseRevision ? { baseRevision } : {}),
         headRevision,
+        revisions: Object.freeze({ ...(baseRevision ? { base: baseRevision } : {}), head: headRevision }),
         generatedDir,
         ...(baseGeneratedDir ? { baseGeneratedDir } : {}),
         source,

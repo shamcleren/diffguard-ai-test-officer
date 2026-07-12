@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { after, before, test } from 'node:test';
 import type { z } from 'zod';
 import type { CollectedContext } from '../collectors/contextCollector.js';
 import type { AgentRuntime, StructuredTurnInput, StructuredTurnResult } from '../runtime/agentRuntime.js';
@@ -7,8 +10,9 @@ import type { RepositoryScan } from '../scanners/repositoryScanner.js';
 import type { ChangeAnalysis } from '../types.js';
 import {
   PR_1684_ANALYSIS,
-  PR_1684_CHECKOUT_EVIDENCE,
   PR_1684_CONTEXT,
+  PR_1684_EVIDENCE_PATHS,
+  PR_1684_HEAD_FILE_EXCERPTS,
   PR_1684_QUERY_ENDPOINT,
   PR_1684_RUNTIME_PLAN,
   PR_1684_SCAN,
@@ -98,12 +102,37 @@ function browserItem(
   };
 }
 
-test('plans dedicated recall-channel coverage for PR 1684', async () => {
+let pr1684HeadDir = '';
+
+before(async () => {
+  pr1684HeadDir = await mkdtemp(join(tmpdir(), 'pr1684-head-'));
+  for (const [path, content] of Object.entries(PR_1684_HEAD_FILE_EXCERPTS)) {
+    const target = join(pr1684HeadDir, path);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, content, 'utf8');
+  }
+});
+
+after(async () => {
+  if (pr1684HeadDir) await rm(pr1684HeadDir, { recursive: true, force: true });
+});
+
+function pr1684EvidenceInput() {
+  return {
+    workspace: {
+      headDir: pr1684HeadDir,
+      revisions: { head: PR_1684_CONTEXT.source?.headSha as string },
+    },
+    evidencePaths: PR_1684_EVIDENCE_PATHS,
+  };
+}
+
+test('plans dedicated recall-channel coverage from the exact PR head workspace', async () => {
   const runtime = new SequenceRuntime([PR_1684_RUNTIME_PLAN]);
   const plan = await planGenericTests({
     context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
     runtime, browserMock: 'allow', webBaseUrl: PR_1684_WEB_BASE_URL,
-    checkoutEvidence: PR_1684_CHECKOUT_EVIDENCE,
+    ...pr1684EvidenceInput(),
   });
 
   const text = plan.items.map((item) => `${item.title} ${item.oracle}`).join('\n');
@@ -137,7 +166,7 @@ test('plans dedicated recall-channel coverage for PR 1684', async () => {
   assert.match(PR_1684_CONTEXT.diffText, /rrf_weights|query_function/);
   assert.equal(PR_1684_QUERY_ENDPOINT, '/api/proxy/bkaidev/resource/knowledgebase/v1/knowledgebase/query/');
   assert.doesNotMatch(PR_1684_CONTEXT.diffText, /routerPath|queryEndpoint/);
-  const checkoutClips = PR_1684_CHECKOUT_EVIDENCE.relevantFileClips.map((clip) => clip.content).join('\n');
+  const checkoutClips = Object.values(PR_1684_HEAD_FILE_EXCERPTS).join('\n');
   assert.match(checkoutClips, /agent-develop[\s\S]*knowledgebase-search/);
   assert.match(checkoutClips, /apiPrefix[\s\S]*knowledgebase\/query/);
 
@@ -303,7 +332,7 @@ test('uses a blocking gap when semantic high-risk requirements lack executable r
   const plan = await planGenericTests({
     context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
     runtime, browserMock: 'allow', webBaseUrl: PR_1684_WEB_BASE_URL,
-    checkoutEvidence: PR_1684_CHECKOUT_EVIDENCE,
+    ...pr1684EvidenceInput(),
   });
 
   assert.ok(plan.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
@@ -332,7 +361,7 @@ test('does not accept keyword-rich but non-executable recall claims or untrusted
   const fallback = await planGenericTests({
     context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
     runtime: claimed, browserMock: 'allow', webBaseUrl: PR_1684_WEB_BASE_URL,
-    checkoutEvidence: PR_1684_CHECKOUT_EVIDENCE,
+    ...pr1684EvidenceInput(),
   });
   assert.equal(claimed.calls.length, 2);
   assert.ok(fallback.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
@@ -341,7 +370,7 @@ test('does not accept keyword-rich but non-executable recall claims or untrusted
   const untrusted = new SequenceRuntime([PR_1684_RUNTIME_PLAN, PR_1684_RUNTIME_PLAN]);
   const noOrigin = await planGenericTests({
     context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
-    runtime: untrusted, browserMock: 'allow', checkoutEvidence: PR_1684_CHECKOUT_EVIDENCE,
+    runtime: untrusted, browserMock: 'allow', ...pr1684EvidenceInput(),
   });
   assert.ok(noOrigin.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
 
@@ -394,6 +423,52 @@ test('blocks generic high-risk runtime gaps and repairs wrapped provider validat
 
 test('requires revision-bound checkout evidence before accepting recall browser semantics', async () => {
   const runtime = new SequenceRuntime([PR_1684_RUNTIME_PLAN, PR_1684_RUNTIME_PLAN]);
+  const spoofedInput = {
+    context: PR_1684_CONTEXT,
+    scan: PR_1684_SCAN,
+    changeAnalysis: PR_1684_ANALYSIS,
+    runtime,
+    browserMock: 'allow' as const,
+    webBaseUrl: PR_1684_WEB_BASE_URL,
+    checkoutEvidence: {
+      revision: PR_1684_CONTEXT.source?.headSha,
+      relevantFileClips: Object.entries(PR_1684_HEAD_FILE_EXCERPTS).map(([path, content]) => ({ path, content })),
+    },
+  };
+  const plan = await planGenericTests(spoofedInput);
+
+  assert.equal(runtime.calls.length, 2);
+  assert.ok(plan.gaps.some((gap) => gap.code === 'trusted-checkout-evidence-unavailable' && gap.severity === 'blocking'));
+  assert.ok(plan.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
+  assert.ok(plan.items.every((item) => item.action.kind === 'native'));
+});
+
+test('revision mismatch and checkout read failures become blocking gaps', async () => {
+  for (const evidenceInput of [
+    {
+      workspace: { headDir: pr1684HeadDir, revisions: { head: '0'.repeat(40) } },
+      evidencePaths: PR_1684_EVIDENCE_PATHS,
+    },
+    {
+      workspace: { headDir: pr1684HeadDir, revisions: { head: PR_1684_CONTEXT.source?.headSha as string } },
+      evidencePaths: [...PR_1684_EVIDENCE_PATHS, 'missing/file.ts'],
+    },
+  ]) {
+    const runtime = new SequenceRuntime([PR_1684_RUNTIME_PLAN, PR_1684_RUNTIME_PLAN]);
+    const plan = await planGenericTests({
+      context: PR_1684_CONTEXT, scan: PR_1684_SCAN, changeAnalysis: PR_1684_ANALYSIS,
+      runtime, browserMock: 'allow', webBaseUrl: PR_1684_WEB_BASE_URL, ...evidenceInput,
+    });
+    assert.ok(plan.gaps.some((gap) => gap.code === 'trusted-checkout-evidence-unavailable' && gap.severity === 'blocking'));
+    assert.ok(plan.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
+  }
+});
+
+test('rejects RRF coverage that omits the dense-only hidden state', async () => {
+  const missingDenseHidden = mutateRecallPlan('RECALL-RRF-WEIGHTS', (item) => {
+    if (item.action.kind === 'browser') item.action.steps.splice(1, 1);
+  });
+  const runtime = new SequenceRuntime([missingDenseHidden, missingDenseHidden]);
   const plan = await planGenericTests({
     context: PR_1684_CONTEXT,
     scan: PR_1684_SCAN,
@@ -401,15 +476,47 @@ test('requires revision-bound checkout evidence before accepting recall browser 
     runtime,
     browserMock: 'allow',
     webBaseUrl: PR_1684_WEB_BASE_URL,
+    ...pr1684EvidenceInput(),
   });
 
-  assert.equal(runtime.calls.length, 2);
   assert.ok(plan.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
-  assert.ok(plan.items.every((item) => item.action.kind === 'native'));
 });
 
 test('rejects adversarial recall plans that use unordered or unrelated browser evidence', async () => {
   const adversarialPlans: Array<[string, TestPlan]> = [
+    ['only the dense-only RRF hidden state is asserted', mutateRecallPlan('RECALL-RRF-WEIGHTS', (item) => {
+      if (item.action.kind === 'browser') item.action.steps = item.action.steps.slice(0, 2);
+    })],
+    ['the dense-only hidden assertion is duplicated', mutateRecallPlan('RECALL-RRF-WEIGHTS', (item) => {
+      if (item.action.kind === 'browser') item.action.steps.splice(2, 0, structuredClone(item.action.steps[1]!));
+    })],
+    ['the bm25-only hidden assertion is missing', mutateRecallPlan('RECALL-RRF-WEIGHTS', (item) => {
+      if (item.action.kind === 'browser') item.action.steps.pop();
+    })],
+    ['the final transition clicks the wrong channel', mutateRecallPlan('RECALL-RRF-WEIGHTS', (item) => {
+      if (item.action.kind !== 'browser') return;
+      item.action.steps[7] = { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } };
+    })],
+    ['the complementary weight is numerically wrong', mutateRecallPlan('RECALL-RRF-WEIGHTS', (item) => {
+      if (item.action.kind !== 'browser') return;
+      item.action.steps[6] = { op: 'assertText', locator: { by: 'text', value: 'BM25 词法检索' }, value: '50%' };
+    })],
+    ['an extra RRF visible assertion is inserted', mutateRecallPlan('RECALL-RRF-WEIGHTS', (item) => {
+      if (item.action.kind !== 'browser') return;
+      item.action.steps.splice(4, 0, { op: 'assertVisible', locator: { by: 'text', value: 'RRF 融合权重' } });
+    })],
+    ['the slider fill happens before mixed visibility', mutateRecallPlan('RECALL-RRF-WEIGHTS', (item) => {
+      if (item.action.kind !== 'browser') return;
+      const visible = item.action.steps[3]!;
+      item.action.steps[3] = item.action.steps[4]!;
+      item.action.steps[4] = visible;
+    })],
+    ['the weight assertions are reversed', mutateRecallPlan('RECALL-RRF-WEIGHTS', (item) => {
+      if (item.action.kind !== 'browser') return;
+      const dense = item.action.steps[5]!;
+      item.action.steps[5] = item.action.steps[6]!;
+      item.action.steps[6] = dense;
+    })],
     ['correct route appears only after the semantic interaction', mutateRecallPlan('RECALL-LAST-CHANNEL', (item) => {
       if (item.action.kind !== 'browser') return;
       item.action.steps = [
@@ -483,7 +590,7 @@ test('rejects adversarial recall plans that use unordered or unrelated browser e
       runtime,
       browserMock: 'allow',
       webBaseUrl: PR_1684_WEB_BASE_URL,
-      checkoutEvidence: PR_1684_CHECKOUT_EVIDENCE,
+      ...pr1684EvidenceInput(),
     });
     assert.ok(
       plan.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'),

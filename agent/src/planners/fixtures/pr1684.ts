@@ -2,7 +2,6 @@ import type { CollectedContext } from '../../collectors/contextCollector.js';
 import type { RepositoryScan } from '../../scanners/repositoryScanner.js';
 import type { ChangeAnalysis } from '../../types.js';
 import type { TestPlan, TestPlanItem } from '../testPlan.js';
-import type { CheckoutEvidence } from '../genericTestPlanPlanner.js';
 
 const CHANGED_PATHS = [
   'src/frontend/sdk/src/hooks/use-knowledge-http.ts',
@@ -30,21 +29,36 @@ export const PR_1684_QUERY_ENDPOINT = '/api/proxy/bkaidev/resource/knowledgebase
 
 export const PR_1684_CONTEXT: CollectedContext = {
   diffText: [
-    'diff --git a/src/frontend/website/lib/client/src/components/knowledge/search-setting/index.vue b/src/frontend/website/lib/client/src/components/knowledge/search-setting/index.vue',
-    '+label="检索方式"',
-    '+:description="可多选召回通道，至少选择一个；多选时结果按 RRF 融合"',
-    '+name: "语义检索", tips: "使用向量（dense）检索的结果返回"',
-    '+name: "BM25 词法检索", tips: "使用 BM25 词法（关键字 / 精确实体）检索的结果返回"',
-    '+// 不能全空（最后一个不可取消）',
-    '+<span>RRF 融合权重</span>',
-    '+<span>语义检索：{{ rrfVectorWeightPercent }}%</span>',
-    '+<span>BM25 词法：{{ 100 - rrfVectorWeightPercent }}%</span>',
-    'diff --git a/src/frontend/website/lib/client/src/http/helper/knowledge.ts b/src/frontend/website/lib/client/src/http/helper/knowledge.ts',
-    '+recall_channels: data.recallChannels?.length ? data.recallChannels : ["dense"]',
-    '+rrf_weights: data.rrfWeights',
-    'diff --git a/src/frontend/website/lib/client/src/views/agent-develop/children/knowledgebase-search/components/search-result.vue b/src/frontend/website/lib/client/src/views/agent-develop/children/knowledgebase-search/components/search-result.vue',
-    '+name: "检索方式", value: recallChannelsLabel()',
-    '+name: "RRF 融合权重", value: formatRrfWeights()',
+    '@@ -30,22 +31,22 @@',
+    '     <bk-form-item',
+    '       required',
+    '       label="检索方式"',
+    '+      :description="\'可多选召回通道，至少选择一个；多选时结果按 RRF 融合\'"',
+    '     >',
+    '       <section',
+    '-        v-for="queryFunction in queryFunctions"',
+    '-        :key="queryFunction.id"',
+    '+        v-for="recallChannel in recallChannelOptions"',
+    '+        :key="recallChannel.id"',
+    '@@ -68,6 +69,31 @@',
+    '+        <section',
+    '+          v-if="isMultiChannel"',
+    '+          class="settings-query-param-item column-span-2"',
+    '+        >',
+    '+          <span class="settings-query-param-item-label radio-label">',
+    '+            RRF 融合权重',
+    '+          </span>',
+    '+              <span>语义检索：{{ rrfVectorWeightPercent }}%</span>',
+    '+              <span>BM25 词法：{{ rrfFulltextWeightPercent }}%</span>',
+    '+// 召回通道（多选复选框）：dense=语义，bm25=词法；至少一个，不能全空。',
+    '+// 切换召回通道：勾选新增、取消移除；不能全空（最后一个不可取消）。',
+    '+  rrf_weights: data.rrfWeights,',
+    '+  recall_channels: data.recallChannels?.length ? data.recallChannels : [\'dense\'],',
+    '+const formatRrfWeights = () => {',
+    '       name: \'检索方式\',',
+    '+      value: recallChannelsLabel(),',
+    '+      name: \'RRF 融合权重\',',
+    '+      value: formatRrfWeights(),',
   ].join('\n'),
   requirementText: 'Allow knowledge search recall channel selection while preserving request compatibility and clear result summaries.',
   changedPaths: [...CHANGED_PATHS],
@@ -63,64 +77,206 @@ export const PR_1684_CONTEXT: CollectedContext = {
   },
 };
 
-export const PR_1684_CHECKOUT_EVIDENCE: CheckoutEvidence = {
-  revision: '7fa9be41159280bbd2d63b3a93dc4d2bbd031df4',
-  relevantFileClips: [
-    {
-      path: 'src/frontend/website/lib/client/src/router/index.ts',
-      content: `const KnowledgebaseSearch = () => import('../views/agent-develop/children/knowledgebase-search/index.vue');
-{
-  path: 'agent-develop',
-  component: AgentDevelop,
-  redirect: '/agent-develop/agent/list',
-  children: [{
-    path: 'knowledgebase-search',
-    name: 'knowledgebase-search',
-    component: KnowledgebaseSearch,
-  }],
-}`,
-    },
-    {
-      path: 'src/frontend/website/lib/client/src/http/modules/knowledge.ts',
-      content: `const apiPrefix = '/api/proxy/bkaidev/resource/knowledgebase/v1';
+export const PR_1684_HEAD_FILE_EXCERPTS = Object.freeze({
+  'src/frontend/website/lib/client/src/router/index.ts': [
+    `const KnowledgebaseSearch = () => import(/* webpackChunkName: "KnowledgebaseSearch" */ '../views/agent-develop/children/knowledgebase-search/index.vue');`,
+    `        {
+          path: 'agent-develop',
+          name: 'agent-develop',
+          component: AgentDevelop,
+          redirect: '/agent-develop/agent/list',
+          children: [`,
+    `            {
+              path: 'knowledgebase-search',
+              name: 'knowledgebase-search',
+              component: KnowledgebaseSearch,
+              meta: {
+                permissions: [PlatformPermissionAction.AccessPlatform],
+              },
+            },`,
+  ].join('\n'),
+  'src/frontend/website/lib/client/src/http/modules/knowledge.ts': [
+    `const apiPrefix = '/api/proxy/bkaidev/resource/knowledgebase/v1';`,
+    `// 查询知识
 export const queryKnowledge = (data: IKnowledgeQuery) => fetch
-  .post<IKnowledgeQueryResultApi>(\`${'${apiPrefix}'}/knowledgebase/query/\`, transferKnowledgeQueryParam(data), { timeout: 300000 })
+  .post<IKnowledgeQueryResultApi>(\`\${apiPrefix}/knowledgebase/query/\`, transferKnowledgeQueryParam(data), { timeout: 300000 })
   .then(transferKnowledgeQueryResultApi);`,
-    },
-    {
-      path: 'src/frontend/website/lib/client/src/components/knowledge/search-setting/index.vue',
-      content: `<bk-form-item required label="检索方式" :description="'可多选召回通道，至少选择一个；多选时结果按 RRF 融合'">
-  <section v-for="recallChannel in recallChannelOptions" :key="recallChannel.id" />
-  <span>RRF 融合权重</span>
-  <bk-slider class="settings-query-param-item-slider g-flex-1" :model-value="rrfVectorWeightPercent" />
-  <span>语义检索：{{ rrfVectorWeightPercent }}%</span>
-  <span>BM25 词法：{{ rrfFulltextWeightPercent }}%</span>
-</bk-form-item>
+  ].join('\n'),
+  'src/frontend/website/lib/client/src/components/knowledge/search-setting/index.vue': [
+    `    <bk-form-item
+      required
+      label="检索方式"
+      :description="'可多选召回通道，至少选择一个；多选时结果按 RRF 融合'"
+    >
+      <section
+        v-for="recallChannel in recallChannelOptions"
+        :key="recallChannel.id"
+        class="settings-query-function g-flex-row"
+        @click="recallChannel.disabled || disabled ? null : handleRecallChannelToggle(recallChannel.id)"
+      >
+        <i :class="recallChannel.icon"></i>
+        <h3 class="settings-query-function-title g-flex g-flex-col">
+          <span class="settings-query-function-title-name">{{ recallChannel.name }}</span>
+          <span class="settings-query-function-title-tips">{{ recallChannel.tips }}</span>
+        </h3>
+        <bk-checkbox
+          :disabled="recallChannel.disabled || disabled"
+          :model-value="isRecallChannelChecked(recallChannel.id)"
+        />
+      </section>
+    </bk-form-item>
+    <bk-form-item
+      label="检索参数"
+    >
+      <section class="settings-query-param">
+        <section class="settings-query-param-item column-span-2">
+          <span class="settings-query-param-item-label">
+            文档片段数
+          </span>
+          <render-slider
+            :model-value="knowledgeQuerySetting?.documentFragmentCount"
+            :min-value="0"
+            :max-value="100"
+            :show-between-label="true"
+            :disabled="disabled"
+            :show-tip="true"
+            :step="1"
+            @update:model-value="handleQueryChange('documentFragmentCount', $event)"
+          />
+        </section>
+        <section
+          v-if="isMultiChannel"
+          class="settings-query-param-item column-span-2"
+        >
+          <span class="settings-query-param-item-label radio-label">
+            RRF 融合权重
+          </span>
+          <section class="g-flex-row">
+            <bk-slider
+              class="settings-query-param-item-slider g-flex-1"
+              :model-value="rrfVectorWeightPercent"
+              :min-value="0"
+              :max-value="100"
+              :step="5"
+              :show-between-label="true"
+              :disable="disabled"
+              show-tip
+              @update:model-value="handleRrfWeightChange"
+            />
+            <section class="rrf-weight-tips">
+              <span>语义检索：{{ rrfVectorWeightPercent }}%</span>
+              <span>BM25 词法：{{ rrfFulltextWeightPercent }}%</span>`,
+    `const rrfFulltextWeightPercent = computed(() => 100 - rrfVectorWeightPercent.value);
+
+// 召回通道（多选复选框）：dense=语义，bm25=词法；至少一个，不能全空。
 const recallChannelOptions = [
-  { id: 'dense', disabled: false, name: '语义检索', tips: '使用向量（dense）检索的结果返回' },
-  { id: 'bm25', disabled: false, name: 'BM25 词法检索', tips: '使用 BM25 词法（关键字 / 精确实体）检索的结果返回' },
+  {
+    id: 'dense',
+    disabled: false,
+    icon: 'bkaidev-icon bkaidev-tubiao-2',
+    name: '语义检索',
+    tips: '使用向量（dense）检索的结果返回',
+  },
+  {
+    id: 'bm25',
+    disabled: false,
+    icon: 'bkaidev-icon bkaidev-hunhejiansuo',
+    name: 'BM25 词法检索',
+    tips: '使用 BM25 词法（关键字 / 精确实体）检索的结果返回',
+  },
 ];
-const currentRecallChannels = computed(() => props.knowledgeQuerySetting?.recallChannels?.length
-  ? props.knowledgeQuerySetting.recallChannels : ['dense']);`,
-    },
-    {
-      path: 'src/frontend/website/lib/client/src/views/agent-develop/children/knowledgebase-search/index.vue',
-      content: `<bk-input v-model="knowledgeQuery.query" placeholder="请输入检索内容" />
-<bk-button theme="primary" :loading="isQueryLoading" @click="handleTest">
-  测试
-</bk-button>`,
-    },
-    {
-      path: 'src/frontend/website/lib/client/src/views/agent-develop/children/knowledgebase-search/components/search-result.vue',
-      content: `<section v-if="knowledgeQueryResult" class="search-result-main">
-  <ul class="search-params"><li v-for="item in params">{{ item.name }} {{ item.value }}</li></ul>
-</section>
-const RECALL_CHANNEL_LABELS = { dense: '语义检索', bm25: 'BM25 词法检索' };
-const recallChannelsLabel = () => channels.map(channel => RECALL_CHANNEL_LABELS[channel]).join(' + ');
-const params = computed(() => [{ name: '检索方式', value: recallChannelsLabel() }]);`,
-    },
-  ],
+
+const currentRecallChannels = computed<string[]>(() => {
+  const channels = props.knowledgeQuerySetting?.recallChannels;
+  return channels?.length ? channels : ['dense'];
+});
+
+// 多通道（>=2）时才展示 RRF 融合权重
+const isMultiChannel = computed(() => currentRecallChannels.value.length >= 2);
+
+const isRecallChannelChecked = (channelId: string) => currentRecallChannels.value.includes(channelId);
+
+// 切换召回通道：勾选新增、取消移除；不能全空（最后一个不可取消）。
+// 同时按通道数派生 queryFunction 以兼容旧字段（后端以 recall_channels 优先）。
+const handleRecallChannelToggle = (channelId: string) => {
+  const current = [...currentRecallChannels.value];
+  const index = current.indexOf(channelId);
+  let next: string[];
+  if (index > -1) {
+    if (current.length <= 1) return;
+    next = current.filter(item => item !== channelId);`,
+  ].join('\n'),
+  'src/frontend/website/lib/client/src/views/agent-develop/children/knowledgebase-search/index.vue': `          <auto-height-textarea
+            v-model="knowledgeQuery.query"
+            :height="200"
+            :max-height="200"
+            placeholder="请输入检索内容"
+          />
+        </bk-form-item>
+        <section class="search-main-footer">
+          <bk-button
+            theme="primary"
+            :loading="isQueryLoading"
+            @click="handleTest"
+          >
+            测试
+          </bk-button>`,
+  'src/frontend/website/lib/client/src/views/agent-develop/children/knowledgebase-search/components/search-result.vue': [
+    `<template>
+  <bk-loading
+    :loading="isQueryLoading"
+  >
+    <section
+      v-if="knowledgeQueryResult"
+      class="search-result-main"
+    >
+      <h3 class="result-title">检索参数</h3>
+      <ul class="search-params">
+        <li
+          v-for="item in params"
+          :key="item.name"
+          class="search-params-item"
+        >`,
+    `const formatRrfWeights = () => {
+  const vectorWeight = props.knowledgeQuery?.rrfWeights?.vector ?? 0.5;
+  const normalizedVectorWeight = Math.min(Math.max(Number(vectorWeight) || 0, 0), 1);
+  const vectorPercent = Math.round(normalizedVectorWeight * 100);
+  return \`语义检索 \${vectorPercent}% / BM25 词法 \${100 - vectorPercent}%\`;
 };
+
+const RECALL_CHANNEL_LABELS: Record<string, string> = {
+  dense: '语义检索',
+  bm25: 'BM25 词法检索',
+};
+const recallChannelsLabel = () => {
+  const channels = props.knowledgeQuery?.recallChannels?.length
+    ? props.knowledgeQuery.recallChannels
+    : ['dense'];
+  return channels.map(channel => RECALL_CHANNEL_LABELS[channel] || channel).join(' + ');
+};
+
+const params = computed(() => {
+  return [
+    {
+      name: '查询运行态',
+      value: '自动按索引产物匹配',
+    },
+    {
+      name: '检索方式',
+      value: recallChannelsLabel(),
+    },
+    {
+      name: '文档片段数',
+      value: props.knowledgeQuery?.documentFragmentCount,
+    },
+    ...((props.knowledgeQuery?.recallChannels?.length ?? 0) >= 2 ? [{
+      name: 'RRF 融合权重',
+      value: formatRrfWeights(),
+    }] : []),`,
+  ].join('\n'),
+} as const);
+
+export const PR_1684_EVIDENCE_PATHS = Object.freeze(Object.keys(PR_1684_HEAD_FILE_EXCERPTS).sort());
 
 export const PR_1684_SCAN: RepositoryScan = {
   rootDir: '/fixture/bk-aidev', packageManager: 'npm',
@@ -242,12 +398,13 @@ export const PR_1684_RUNTIME_PLAN: TestPlan = {
       'RRF 仅在 mixed 状态显示',
       'RRF 仅在 mixed 状态可见，dense 与 bm25 权重互补且总和为 100%。',
       [
+        { op: 'assertHidden', locator: { by: 'text', value: 'RRF 融合权重' } },
         { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
         { op: 'assertVisible', locator: { by: 'text', value: 'RRF 融合权重' } },
         { op: 'fill', locator: { by: 'css', value: '.settings-query-param-item-slider' }, value: '60' },
         { op: 'assertText', locator: { by: 'text', value: '语义检索' }, value: '60%' },
         { op: 'assertText', locator: { by: 'text', value: 'BM25 词法检索' }, value: '40%' },
-        { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
+        { op: 'click', locator: { by: 'text', value: '语义检索' } },
         { op: 'assertHidden', locator: { by: 'text', value: 'RRF 融合权重' } },
       ],
     ),

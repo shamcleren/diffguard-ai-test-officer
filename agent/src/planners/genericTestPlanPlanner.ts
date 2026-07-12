@@ -6,6 +6,12 @@ import { stringifyCanonicalJson } from '../runtime/canonicalJson.js';
 import { createDiagnosticSanitizer } from '../runtime/diagnosticSanitizer.js';
 import type { RepositoryScan } from '../scanners/repositoryScanner.js';
 import type { ChangeAnalysis } from '../types.js';
+import type { WorkspaceHandle } from '../workspace/workspaceManager.js';
+import {
+  collectCheckoutEvidenceFromWorkspace,
+  isTrustedCheckoutEvidence,
+  type TrustedCheckoutEvidence,
+} from './checkoutEvidence.js';
 import { TEST_PLAN_LIMITS, TEST_PLAN_SCHEMA, type TestPlan, type TestPlanItem } from './testPlan.js';
 import { TEST_PLAN_JSON_SCHEMA, TEST_PLAN_SEMANTIC_CONTRACT } from './testPlanJsonSchema.js';
 
@@ -33,18 +39,10 @@ export interface PlanGenericTestsInput {
   browserMock: 'allow' | 'deny';
   /** Trusted browser harness base URL; the runtime may not invent another origin. */
   webBaseUrl?: string;
-  /** Bounded source clips read from the exact head checkout by trusted host code. */
-  checkoutEvidence?: CheckoutEvidence;
-}
-
-export interface CheckoutEvidence {
-  revision: string;
-  relevantFileClips: readonly RelevantFileClip[];
-}
-
-export interface RelevantFileClip {
-  path: string;
-  content: string;
+  /** WorkspaceManager-produced checkout. Source contents are read internally. */
+  workspace?: Pick<WorkspaceHandle, 'headDir' | 'revisions'>;
+  /** Bounded portable paths selected by trusted orchestration policy. */
+  evidencePaths?: readonly string[];
 }
 
 type BrowserAction = Extract<TestPlanItem['action'], { kind: 'browser' }>;
@@ -260,43 +258,24 @@ function matchesPayloadSteps(steps: readonly BrowserStep[], evidence: RecallExec
 
 function matchesRrfSteps(steps: readonly BrowserStep[], evidence: RecallExecutionEvidence): boolean {
   const semantic = semanticSteps(steps);
-  let mode: RecallMode = 'dense';
-  let visibleIndex = -1;
-  let fillIndex = -1;
-  let hiddenIndex = -1;
-  let densePercent: number | undefined;
-  let bm25Percent: number | undefined;
-  for (let index = 0; index < semantic.length; index += 1) {
-    const step = semantic[index] as BrowserStep;
-    if (step.op === 'click') {
-      const channel = channelForLocator(step.locator, evidence);
-      if (!channel) return false;
-      mode = toggleMode(mode, channel);
-      continue;
-    }
-    if (step.op === 'assertVisible' && isRrfLocator(step.locator, evidence) && mode === 'mixed' && visibleIndex < 0) {
-      visibleIndex = index;
-      continue;
-    }
-    if (step.op === 'fill' && locatorEquals(step.locator, { by: 'css', value: evidence.rrfSliderSelector })
-      && visibleIndex >= 0 && mode === 'mixed') {
-      fillIndex = index;
-      continue;
-    }
-    if (step.op === 'assertText' && fillIndex >= 0 && mode === 'mixed') {
-      if (normalizeText(step.locator.value) === normalizeText(evidence.dense.label)) densePercent = parsePercent(step.value);
-      else if (normalizeText(step.locator.value) === normalizeText(evidence.bm25.label)) bm25Percent = parsePercent(step.value);
-      else return false;
-      continue;
-    }
-    if (step.op === 'assertHidden' && isRrfLocator(step.locator, evidence) && mode !== 'mixed'
-      && densePercent !== undefined && bm25Percent !== undefined && densePercent + bm25Percent === 100) {
-      hiddenIndex = index;
-      continue;
-    }
-    return false;
-  }
-  return visibleIndex > 0 && fillIndex > visibleIndex && hiddenIndex > fillIndex;
+  if (semantic.length !== 8) return false;
+  const [denseHidden, selectBm25, mixedVisible, fillWeight, denseWeight, bm25Weight, selectDense, bm25Hidden] = semantic;
+  if (!denseHidden || denseHidden.op !== 'assertHidden' || !isRrfLabelLocator(denseHidden.locator, evidence)) return false;
+  if (!selectBm25 || selectBm25.op !== 'click' || channelForLocator(selectBm25.locator, evidence) !== 'bm25') return false;
+  if (!mixedVisible || mixedVisible.op !== 'assertVisible' || !isRrfLabelLocator(mixedVisible.locator, evidence)) return false;
+  if (!fillWeight || fillWeight.op !== 'fill'
+    || !locatorEquals(fillWeight.locator, { by: 'css', value: evidence.rrfSliderSelector })
+    || !/^(?:100|[0-9]{1,2})$/.test(fillWeight.value)) return false;
+  if (!denseWeight || denseWeight.op !== 'assertText'
+    || !locatorEquals(denseWeight.locator, { by: 'text', value: evidence.dense.label })) return false;
+  if (!bm25Weight || bm25Weight.op !== 'assertText'
+    || !locatorEquals(bm25Weight.locator, { by: 'text', value: evidence.bm25.label })) return false;
+  const densePercent = parsePercent(denseWeight.value);
+  const bm25Percent = parsePercent(bm25Weight.value);
+  if (densePercent === undefined || bm25Percent === undefined
+    || densePercent !== Number(fillWeight.value) || densePercent + bm25Percent !== 100) return false;
+  if (!selectDense || selectDense.op !== 'click' || channelForLocator(selectDense.locator, evidence) !== 'dense') return false;
+  return Boolean(bm25Hidden && bm25Hidden.op === 'assertHidden' && isRrfLabelLocator(bm25Hidden.locator, evidence));
 }
 
 function matchesResultSummarySteps(steps: readonly BrowserStep[], evidence: RecallExecutionEvidence): boolean {
@@ -373,9 +352,8 @@ function isSubmitLocator(locator: BrowserLocator, evidence: RecallExecutionEvide
     && normalizeText(locator.name ?? '') === normalizeText(evidence.submitName);
 }
 
-function isRrfLocator(locator: BrowserLocator, evidence: RecallExecutionEvidence): boolean {
-  return (locator.by === 'text' && normalizeText(locator.value) === normalizeText(evidence.rrfLabel))
-    || locatorEquals(locator, { by: 'css', value: evidence.rrfSliderSelector });
+function isRrfLabelLocator(locator: BrowserLocator, evidence: RecallExecutionEvidence): boolean {
+  return locatorEquals(locator, { by: 'text', value: evidence.rrfLabel });
 }
 
 function locatorEquals(left: BrowserLocator, right: BrowserLocator): boolean {
@@ -412,33 +390,13 @@ function hasExactSuccessfulQueryMock(action: BrowserAction, evidence: RecallExec
       && route.status >= 200 && route.status < 300 && route.body !== undefined);
 }
 
-const CHECKOUT_EVIDENCE_LIMITS = Object.freeze({
-  clips: 12,
-  pathCharacters: 4_096,
-  clipBytes: 16 * 1024,
-  aggregateBytes: 64 * 1024,
-});
-
 function extractRecallExecutionEvidence(
-  input: CheckoutEvidence | undefined,
+  input: TrustedCheckoutEvidence | undefined,
   expectedRevision: string | undefined,
 ): RecallExecutionEvidence | undefined {
-  if (!input || !expectedRevision || input.revision !== expectedRevision || !/^[0-9a-f]{40}$/i.test(input.revision)) return undefined;
-  if (!Array.isArray(input.relevantFileClips) || input.relevantFileClips.length === 0
-    || input.relevantFileClips.length > CHECKOUT_EVIDENCE_LIMITS.clips) return undefined;
-  let aggregateBytes = 0;
-  const clips: RelevantFileClip[] = [];
-  const paths = new Set<string>();
-  for (const clip of input.relevantFileClips) {
-    if (!clip || typeof clip.path !== 'string' || typeof clip.content !== 'string'
-      || clip.path.length > CHECKOUT_EVIDENCE_LIMITS.pathCharacters || !isPortableEvidencePath(clip.path)) return undefined;
-    const bytes = Buffer.byteLength(clip.content, 'utf8');
-    aggregateBytes += bytes;
-    if (bytes > CHECKOUT_EVIDENCE_LIMITS.clipBytes || aggregateBytes > CHECKOUT_EVIDENCE_LIMITS.aggregateBytes
-      || paths.has(clip.path)) return undefined;
-    paths.add(clip.path);
-    clips.push(clip);
-  }
+  if (!input || !isTrustedCheckoutEvidence(input) || !expectedRevision
+    || input.revision !== expectedRevision || !/^[0-9a-f]{40}$/i.test(input.revision)) return undefined;
+  const clips = input.relevantFileClips;
 
   const page = clips.find((clip) => /placeholder\s*=/.test(clip.content) && /<(?:bk-)?button\b/i.test(clip.content));
   const settings = clips.find((clip) => /recallChannelOptions/.test(clip.content) && /<(?:bk-)?slider\b/i.test(clip.content));
@@ -520,11 +478,6 @@ function extractChannels(content: string): { dense?: { id: string; label: string
   return result.dense && result.bm25 ? result : undefined;
 }
 
-function isPortableEvidencePath(value: string): boolean {
-  return /^[A-Za-z0-9._/-]+$/.test(value) && !value.startsWith('/')
-    && value.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
-}
-
 function capture(content: string, pattern: RegExp): string | undefined {
   return content.match(pattern)?.[1]?.trim();
 }
@@ -563,7 +516,26 @@ export async function planGenericTests(input: PlanGenericTestsInput): Promise<Te
   const sanitizer = createDiagnosticSanitizer(process.env, PLANNER_PROMPT_LIMITS.totalBytes);
   const { baseline, gaps: baselineGaps } = buildDeterministicBaseline(input.scan, input.changeAnalysis);
   const requirements = deriveRiskRequirements(input.context, input.changeAnalysis);
-  const recallEvidence = extractRecallExecutionEvidence(input.checkoutEvidence, input.context.source?.headSha);
+  let trustedCheckoutEvidence: TrustedCheckoutEvidence | undefined;
+  let checkoutEvidenceGap: TestPlan['gaps'][number] | undefined;
+  if (requirements.some((requirement) => requirement.id.startsWith('recall-'))) {
+    try {
+      if (!input.workspace || !input.evidencePaths) throw new Error('workspace evidence is missing');
+      trustedCheckoutEvidence = await collectCheckoutEvidenceFromWorkspace(
+        input.workspace,
+        input.context.source?.headSha,
+        input.evidencePaths,
+      );
+    } catch {
+      checkoutEvidenceGap = {
+        code: 'trusted-checkout-evidence-unavailable',
+        detail: 'Revision-bound source evidence could not be produced safely from the exact prepared head checkout.',
+        severity: 'blocking',
+      };
+    }
+  }
+  const effectiveBaselineGaps = checkoutEvidenceGap ? [...baselineGaps, checkoutEvidenceGap] : baselineGaps;
+  const recallEvidence = extractRecallExecutionEvidence(trustedCheckoutEvidence, input.context.source?.headSha);
   const trustedBrowserBaseUrl = normalizeTrustedBrowserBaseUrl(input.webBaseUrl ?? input.scan.entrypoints.web);
   const planningPrompt = await buildPlanningPrompt(input, baseline, requirements, trustedBrowserBaseUrl, recallEvidence, sanitizer);
 
@@ -584,7 +556,7 @@ export async function planGenericTests(input: PlanGenericTestsInput): Promise<Te
   if (!candidate || firstFailure) {
     if (!isRepairableFailure(firstFailure)) {
       return handleRuntimeFailure(
-        input.runtime, baseline, baselineGaps, requirements, input.changeAnalysis.riskLevel,
+        input.runtime, baseline, effectiveBaselineGaps, requirements, input.changeAnalysis.riskLevel,
         hasUntrustedBrowserCandidate(candidate, trustedBrowserBaseUrl),
       );
     }
@@ -599,16 +571,16 @@ export async function planGenericTests(input: PlanGenericTestsInput): Promise<Te
       validateCandidateSemantics(candidate, requirements, input.browserMock, trustedBrowserBaseUrl, recallEvidence);
     } catch {
       return handleRuntimeFailure(
-        input.runtime, baseline, baselineGaps, requirements, input.changeAnalysis.riskLevel,
+        input.runtime, baseline, effectiveBaselineGaps, requirements, input.changeAnalysis.riskLevel,
         hasUntrustedBrowserCandidate(candidate, trustedBrowserBaseUrl),
       );
     }
   }
 
-  const merged = mergePlans(baseline, baselineGaps, candidate, requirements, trustedBrowserBaseUrl, recallEvidence, sanitizer);
+  const merged = mergePlans(baseline, effectiveBaselineGaps, candidate, requirements, trustedBrowserBaseUrl, recallEvidence, sanitizer);
   const missing = missingRequirementIds(merged.items, requirements, trustedBrowserBaseUrl, recallEvidence);
   if (missing.length > 0) {
-    return handleRuntimeFailure(input.runtime, baseline, baselineGaps, requirements, input.changeAnalysis.riskLevel);
+    return handleRuntimeFailure(input.runtime, baseline, effectiveBaselineGaps, requirements, input.changeAnalysis.riskLevel);
   }
   return TEST_PLAN_SCHEMA.parse(merged);
 }
