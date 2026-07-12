@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFile } from 'node:fs/promises';
 import { readBoundedRegularFile, type SafeFileSystem, type SafeFileStat } from './safeFileReader.js';
 
 function regularStat(overrides: Partial<SafeFileStat> = {}): SafeFileStat {
   return {
-    dev: 1,
-    ino: 2,
-    size: 4,
+    dev: 1n,
+    ino: 2n,
+    size: 4n,
     isFile: () => true,
     isSymbolicLink: () => false,
     ...overrides,
@@ -30,7 +31,7 @@ test('bounded reader closes its descriptor when reading fails', async () => {
 test('bounded reader rejects opened or post-read identity swaps and closes descriptors', async () => {
   let closed = 0;
   const openedSwap = fakeFileSystem({
-    handleStat: regularStat({ dev: 9, ino: 9 }),
+    handleStat: regularStat({ dev: 9n, ino: 9n }),
     close: async () => { closed += 1; },
   });
   await assert.rejects(
@@ -40,7 +41,7 @@ test('bounded reader rejects opened or post-read identity swaps and closes descr
 
   let lstatCalls = 0;
   const postSwap = fakeFileSystem({
-    lstat: async () => regularStat(lstatCalls++ === 0 ? {} : { dev: 8, ino: 8 }),
+    lstat: async () => regularStat(lstatCalls++ === 0 ? {} : { dev: 8n, ino: 8n }),
     close: async () => { closed += 1; },
   });
   await assert.rejects(
@@ -53,8 +54,8 @@ test('bounded reader rejects opened or post-read identity swaps and closes descr
 test('bounded reader probes one extra byte and rejects file growth', async () => {
   let closed = false;
   const fs = fakeFileSystem({
-    preStat: regularStat({ size: 2 }),
-    handleStat: regularStat({ size: 2 }),
+    preStat: regularStat({ size: 2n }),
+    handleStat: regularStat({ size: 2n }),
     read: async (buffer, offset, length) => {
       buffer.fill(65, offset, offset + length);
       return { bytesRead: length };
@@ -67,6 +68,24 @@ test('bounded reader probes one extra byte and rejects file growth', async () =>
     /exceeds 4 bytes/,
   );
   assert.equal(closed, true);
+});
+
+test('bounded reader compares inode identities exactly beyond Number.MAX_SAFE_INTEGER', async () => {
+  const fs = fakeFileSystem({
+    preStat: regularStat({ ino: 9_007_199_254_740_992n }),
+    handleStat: regularStat({ ino: 9_007_199_254_740_993n }),
+  });
+
+  await assert.rejects(
+    readBoundedRegularFile({ path: '/repo/file', approvedRoot: '/repo', maxBytes: 8, fs }),
+    /identity changed/,
+  );
+});
+
+test('Node adapter requests bigint identity stats for path and descriptor checks', async () => {
+  const source = await readFile(new URL('./safeFileReader.ts', import.meta.url), 'utf8');
+  assert.match(source, /lstat\(path,\s*\{\s*bigint:\s*true\s*\}\)/);
+  assert.match(source, /handle\.stat\(\{\s*bigint:\s*true\s*\}\)/);
 });
 
 function fakeFileSystem(overrides: {

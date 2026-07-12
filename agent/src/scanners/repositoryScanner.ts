@@ -75,7 +75,8 @@ export const REPOSITORY_SCAN_LIMITS = Object.freeze({
   pathCharacters: 4_096,
   pathSegments: 64,
 });
-const COMPOUND_SHELL = /(?:&&|\|\||[|;&<>`()\\\n\r]|\$|\*|\?|^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=)/;
+const LEADING_ENV_ASSIGNMENT = /^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=/;
+const UNSAFE_UNQUOTED_SHELL = new Set(['|', '&', ';', '<', '>', '`', '(', ')', '$', '*', '?', '#', '~', '[', ']', '{', '}', '!', '%', '^']);
 const UNSAFE_SEGMENT = /[\u0000\r\n]/;
 const SHELL_LAUNCHERS = new Set([
   '.', 'alias', 'bash', 'builtin', 'cd', 'cmd', 'cmd.exe', 'command', 'cross-env',
@@ -525,7 +526,7 @@ function classifyScript(name: string): DetectedCommandName | undefined {
 
 function parseSingleCommand(script: string): Pick<DetectedCommand, 'bin' | 'args'> | undefined {
   const trimmed = script.trim();
-  if (!trimmed || COMPOUND_SHELL.test(trimmed)) return undefined;
+  if (!trimmed || hasUnsafeShellSyntax(trimmed)) return undefined;
   const tokens: string[] = [];
   let current = '';
   let tokenStarted = false;
@@ -557,6 +558,22 @@ function parseSingleCommand(script: string): Pick<DetectedCommand, 'bin' | 'args
   if (SHELL_LAUNCHERS.has(bin.toLowerCase()) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(bin)) return undefined;
   if ([bin, ...args].some((token) => UNSAFE_SEGMENT.test(token))) return undefined;
   return { bin, args };
+}
+
+function hasUnsafeShellSyntax(script: string): boolean {
+  if (LEADING_ENV_ASSIGNMENT.test(script)) return true;
+  let quote: '"' | "'" | undefined;
+  for (const character of script) {
+    if (character === '\n' || character === '\r' || character === '\u0000') return true;
+    if (quote) {
+      if (character === quote) quote = undefined;
+      else if (quote === '"' && (character === '$' || character === '`' || character === '\\' || character === '!' || character === '%')) return true;
+      continue;
+    }
+    if (character === '"' || character === "'") quote = character;
+    else if (character === '\\' || UNSAFE_UNQUOTED_SHELL.has(character)) return true;
+  }
+  return Boolean(quote);
 }
 
 function recordOfStrings(value: unknown): Record<string, string> {

@@ -3,9 +3,9 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
 
 export interface SafeFileStat {
-  dev: number | bigint;
-  ino: number | bigint;
-  size: number;
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
   isFile(): boolean;
   isSymbolicLink(): boolean;
 }
@@ -39,12 +39,12 @@ export interface ReadBoundedRegularFileOptions {
 }
 
 const nodeFileSystem: SafeFileSystem = {
-  lstat,
+  lstat: (path) => lstat(path, { bigint: true }),
   realpath,
   async open(path, flags) {
     const handle = await open(path, flags);
     return {
-      stat: () => handle.stat(),
+      stat: () => handle.stat({ bigint: true }),
       async read(buffer, offset, length, position) {
         const result = await handle.read(buffer, offset, length, position);
         return { bytesRead: result.bytesRead };
@@ -81,7 +81,7 @@ export async function readBoundedRegularFile(options: ReadBoundedRegularFileOpti
     const opened = await handle.stat();
     if (!opened.isFile()) throw new SafeFileReadError('not-regular', 'Safe file path must be a regular file.');
     assertSameIdentity(before, opened);
-    if (opened.size > options.maxBytes) throw tooLarge(options.maxBytes);
+    if (opened.size > BigInt(options.maxBytes)) throw tooLarge(options.maxBytes);
 
     const buffer = Buffer.alloc(options.maxBytes + 1);
     let offset = 0;
@@ -120,7 +120,7 @@ function assertRegularPath(stat: SafeFileStat): void {
 }
 
 function assertSameIdentity(left: SafeFileStat, right: SafeFileStat): void {
-  if (String(left.dev) !== String(right.dev) || String(left.ino) !== String(right.ino)) throw identityChanged();
+  if (left.dev !== right.dev || left.ino !== right.ino) throw identityChanged();
 }
 
 function identityChanged(): SafeFileReadError {

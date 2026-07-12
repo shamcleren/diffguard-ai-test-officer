@@ -313,3 +313,26 @@ test('uses locale-independent UTF-16 code-unit ordering', async (t) => {
 
   assert.deepEqual(scan.components.map((component) => component.root), ['A', 'z', 'ä']);
 });
+
+test('falls back for unquoted shell comments and expansions while preserving quoted literals', async (t) => {
+  const fixture = await makeFixture(t);
+  await fixture.write('package.json', JSON.stringify({
+    scripts: {
+      lint: 'eslint src # generated files',
+      typecheck: 'tsc ~/workspace/tsconfig.json',
+      build: 'vite build [ab]',
+      e2e: 'playwright test {chromium,firefox}',
+      test: 'vitest --grep "#tag [a] {b} ~"',
+    },
+  }));
+
+  const scan = await scanRepository({ rootDir: fixture.root, changedPaths: ['package.json'] });
+
+  assert.deepEqual(scan.commands.map(({ name, bin, args }) => ({ name, bin, args })), [
+    { name: 'build', bin: 'npm', args: ['run', 'build'] },
+    { name: 'e2e', bin: 'npm', args: ['run', 'e2e'] },
+    { name: 'lint', bin: 'npm', args: ['run', 'lint'] },
+    { name: 'typecheck', bin: 'npm', args: ['run', 'typecheck'] },
+    { name: 'unit', bin: 'vitest', args: ['--grep', '#tag [a] {b} ~'] },
+  ]);
+});
