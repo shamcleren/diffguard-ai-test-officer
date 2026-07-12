@@ -5,7 +5,7 @@ export async function provisionEnvironment(input: { contract: DeployContract; mo
     console.log('[dry-run] resolve environment plan');
     console.log(`- app: ${input.contract.app.name}`);
     console.log(`- deploy: ${input.contract.deploy.type}`);
-    console.log(`- health: ${input.contract.healthCheck.url}`);
+    console.log(`- health: ${input.contract.healthCheck?.url ?? 'unknown'}`);
     return;
   }
 

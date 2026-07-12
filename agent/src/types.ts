@@ -1,4 +1,5 @@
 import type { RuntimeMode } from './runtime/runtimeConfig.js';
+import type { DetectedCommand, DetectedPackageManager, RepositoryComponent } from './scanners/repositoryScanner.js';
 
 export type RiskLevel = 'low' | 'medium' | 'high';
 export type TestLayer = 'api' | 'browser' | 'database' | 'mock' | 'observability' | 'static';
@@ -46,15 +47,20 @@ export interface DeployContract {
     languageHint?: string;
   };
   deploy: { type: string; chartPath?: string; valuesFile?: string; namespacePrefix?: string; localFallback?: string };
-  healthCheck: { url: string; timeoutSeconds: number };
+  healthCheck?: { url: string; timeoutSeconds: number };
   entrypoints: { web?: { baseUrl: string }; api?: { baseUrl: string } };
   project?: {
     detection?: {
       enabled?: boolean;
       confidenceThreshold?: number;
       overrides?: Record<string, unknown>;
+      packageManager?: DetectedPackageManager;
+      components?: RepositoryComponent[];
+      commands?: DetectedCommand[];
+      relevantFiles?: string[];
     };
   };
+  verificationGaps?: Array<{ code: string; detail: string }>;
   observability?: {
     enabled?: boolean;
     propagationHeaders?: string[];

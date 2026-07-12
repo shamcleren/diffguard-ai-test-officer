@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { scanRepository } from './repositoryScanner.js';
+
+async function makeFixture(t: test.TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'repository-scan-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return {
+    root,
+    async write(path: string, contents: string | Uint8Array) {
+      const target = join(root, path);
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, contents);
+    },
+  };
+}
+
+test('discovers the bk-aidev frontend package and safe native commands', async (t) => {
+  const fixture = await makeFixture(t);
+  await fixture.write('package-lock.json', '{}');
+  await fixture.write('src/frontend/website/package.json', JSON.stringify({
+    name: '@bk-aidev/website',
+    scripts: {
+      lint: 'eslint --ext .ts,.vue lib/client/src',
+      build: 'npm run build:client',
+      dev: 'node scripts/dev.js',
+    },
+    engines: { node: '>= 22' },
+    dependencies: { vue: '^3.5.5', '@blueking/cli-service': '0.2.1' },
+  }));
+  await fixture.write('src/frontend/website/lib/client/src/components/knowledge/search-setting/index.vue', '<template />');
+
+  const scan = await scanRepository({
+    rootDir: fixture.root,
+    changedPaths: ['src/frontend/website/lib/client/src/components/knowledge/search-setting/index.vue'],
+  });
+
+  assert.equal(scan.rootDir, await realpath(fixture.root));
+  assert.equal(scan.packageManager, 'npm');
+  assert.deepEqual(scan.components, [{
+    id: '@bk-aidev/website',
+    root: 'src/frontend/website',
+    role: 'web',
+    runtime: 'node >= 22',
+    framework: 'vue',
+  }]);
+  assert.deepEqual(scan.commands.map(({ name, bin, args, cwd }) => ({ name, bin, args, cwd })), [
+    { name: 'build', bin: 'npm', args: ['run', 'build:client'], cwd: 'src/frontend/website' },
+    { name: 'lint', bin: 'eslint', args: ['--ext', '.ts,.vue', 'lib/client/src'], cwd: 'src/frontend/website' },
+  ]);
+  assert.deepEqual(scan.relevantFiles, [
+    'package-lock.json',
+    'src/frontend/website/lib/client/src/components/knowledge/search-setting/index.vue',
+    'src/frontend/website/package.json',
+  ]);
+});
+
+test('does not invent a web entrypoint when no reliable signal exists', async (t) => {
+  const fixture = await makeFixture(t);
+  await fixture.write('package.json', JSON.stringify({ dependencies: { vue: '^3' } }));
+  await fixture.write('src/ui.ts', 'export const ui = true;');
+
+  const scan = await scanRepository({ rootDir: fixture.root, changedPaths: ['src/ui.ts'] });
+
+  assert.equal(scan.entrypoints.web, undefined);
+  assert.ok(scan.gaps.some((gap) => gap.code === 'web-entrypoint-unknown'));
+});
+
+test('uses package-manager argv for compound scripts and never executes them', async (t) => {
+  const fixture = await makeFixture(t);
+  const marker = join(fixture.root, 'must-not-exist');
+  await fixture.write('package.json', JSON.stringify({
+    scripts: {
+      lint: `eslint src && touch ${marker}`,
+      test: 'vitest run',
+      'test:integration': 'node integration.mjs | tee output.log',
+    },
+  }));
+
+  const scan = await scanRepository({ rootDir: fixture.root, changedPaths: ['package.json'] });
+
+  assert.deepEqual(scan.commands.map(({ name, bin, args }) => ({ name, bin, args })), [
+    { name: 'integration', bin: 'npm', args: ['run', 'test:integration'] },
+    { name: 'lint', bin: 'npm', args: ['run', 'lint'] },
+    { name: 'unit', bin: 'vitest', args: ['run'] },
+  ]);
+  await assert.rejects(readFile(marker), /ENOENT/);
+});
+
+test('detects bounded language manifests and reports malformed files without contents', async (t) => {
+  const fixture = await makeFixture(t);
+  await fixture.write('pyproject.toml', '[project\nsecret = "do-not-leak"');
+  await fixture.write('services/go/go.mod', 'module example.test/service\n\ngo 1.23\n');
+  await fixture.write('services/java/pom.xml', '<project><artifactId>broken');
+  await fixture.write('services/gradle/build.gradle', 'plugins { id "java" }');
+  await fixture.write('requirements.txt', 'pytest==8.0.0\n');
+
+  const scan = await scanRepository({
+    rootDir: fixture.root,
+    changedPaths: ['services/go/main.go', 'services/java/src/App.java', 'services/gradle/src/App.java'],
+  });
+
+  assert.ok(scan.components.some((component) => component.root === 'services/go' && component.runtime === 'go 1.23'));
+  assert.ok(scan.components.some((component) => component.root === 'services/gradle' && component.runtime === 'jvm'));
+  assert.ok(scan.gaps.some((gap) => gap.code === 'manifest-parse-failed'));
+  assert.ok(scan.gaps.every((gap) => !gap.detail.includes('do-not-leak')));
+});
+
+test('rejects absolute, traversal, and symlink-escape changed paths', async (t) => {
+  const fixture = await makeFixture(t);
+  const outside = await mkdtemp(join(tmpdir(), 'repository-scan-outside-'));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await writeFile(join(outside, 'package.json'), '{}');
+  await symlink(outside, join(fixture.root, 'escape'));
+
+  await assert.rejects(scanRepository({ rootDir: fixture.root, changedPaths: ['/etc/passwd'] }), /relative path/);
+  await assert.rejects(scanRepository({ rootDir: fixture.root, changedPaths: ['../outside'] }), /traversal/);
+  await assert.rejects(scanRepository({ rootDir: fixture.root, changedPaths: ['escape/package.json'] }), /outside repository|symbolic link/);
+});
+
+test('sorts and bounds relevant files deterministically', async (t) => {
+  const fixture = await makeFixture(t);
+  const paths: string[] = [];
+  for (let index = 44; index >= 0; index -= 1) {
+    const path = `src/file-${String(index).padStart(2, '0')}.ts`;
+    paths.push(path);
+    await fixture.write(path, `export const value${index} = ${index};`);
+  }
+  await fixture.write('src/oversized.ts', new Uint8Array(256 * 1024 + 1));
+
+  const first = await scanRepository({ rootDir: fixture.root, changedPaths: [...paths, 'src/oversized.ts'] });
+  const second = await scanRepository({ rootDir: fixture.root, changedPaths: [...paths].reverse() });
+
+  assert.equal(first.relevantFiles.length, 40);
+  assert.deepEqual(first.relevantFiles, [...first.relevantFiles].sort());
+  assert.ok(!first.relevantFiles.includes('src/oversized.ts'));
+  assert.deepEqual(first.relevantFiles, second.relevantFiles);
+  assert.ok(first.gaps.some((gap) => gap.code === 'relevant-files-truncated'));
+});

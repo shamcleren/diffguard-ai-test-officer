@@ -107,7 +107,7 @@ ${renderEvidenceIndex(input.evidence)}
 
 - app: ${input.contract.app.name}
 - deploy: ${input.contract.deploy.type}
-- healthCheck: ${input.contract.healthCheck.url}
+- healthCheck: ${input.contract.healthCheck?.url ?? 'N/A'}
 - apiBaseUrl: ${input.contract.entrypoints.api?.baseUrl ?? 'N/A'}
 - webBaseUrl: ${input.contract.entrypoints.web?.baseUrl ?? 'N/A'}
 
@@ -458,7 +458,7 @@ export function generateHtmlReport(input: ReportInput): string {
       <ul>
         <li>app: ${escapeHtml(input.contract.app.name)}</li>
         <li>deploy: ${escapeHtml(input.contract.deploy.type)}</li>
-        <li>healthCheck: ${escapeHtml(input.contract.healthCheck.url)}</li>
+        <li>healthCheck: ${escapeHtml(input.contract.healthCheck?.url ?? 'N/A')}</li>
         <li>apiBaseUrl: ${escapeHtml(input.contract.entrypoints.api?.baseUrl ?? 'N/A')}</li>
         <li>webBaseUrl: ${escapeHtml(input.contract.entrypoints.web?.baseUrl ?? 'N/A')}</li>
       </ul>

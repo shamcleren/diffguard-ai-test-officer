@@ -1,0 +1,492 @@
+import { lstat, readFile, realpath } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+
+export type DetectedCommandName = 'lint' | 'typecheck' | 'build' | 'unit' | 'integration' | 'e2e' | 'dev';
+export type DetectedPackageManager = 'npm' | 'pnpm' | 'yarn' | 'uv' | 'pip' | 'go' | 'maven' | 'gradle';
+
+export interface DetectedCommand {
+  name: DetectedCommandName;
+  bin: string;
+  args: string[];
+  cwd: string;
+  source: string;
+}
+
+export interface RepositoryComponent {
+  id: string;
+  root: string;
+  role: 'web' | 'api' | 'worker' | 'library' | 'unknown';
+  runtime: string;
+  framework?: string;
+}
+
+export interface RepositoryScanGap {
+  code: string;
+  detail: string;
+}
+
+export interface RepositoryScan {
+  rootDir: string;
+  packageManager?: DetectedPackageManager;
+  components: RepositoryComponent[];
+  commands: DetectedCommand[];
+  entrypoints: { web?: string; api?: string };
+  relevantFiles: string[];
+  gaps: RepositoryScanGap[];
+}
+
+export interface ScanRepositoryInput {
+  rootDir: string;
+  changedPaths: string[];
+}
+
+const KNOWN_FILES = [
+  'package.json',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'pyproject.toml',
+  'requirements.txt',
+  'uv.lock',
+  'go.mod',
+  'pom.xml',
+  'build.gradle',
+  'build.gradle.kts',
+  'gradlew',
+  'vite.config.ts',
+  'vite.config.js',
+  'playwright.config.ts',
+  'playwright.config.js',
+  'vitest.config.ts',
+  'jest.config.js',
+  'pytest.ini',
+] as const;
+const MAX_MANIFEST_BYTES = 256 * 1024;
+const MAX_RELEVANT_FILES = 40;
+const MAX_CANDIDATE_DIRECTORIES = 256;
+const COMPOUND_SHELL = /(?:&&|\|\||[|;&<>`\n\r]|\$\(|\$\{|\*|\?)/;
+const UNSAFE_SEGMENT = /[\u0000\r\n]/;
+
+interface CandidateFile {
+  absolute: string;
+  relative: string;
+  name: string;
+  contents: string;
+}
+
+export async function scanRepository(input: ScanRepositoryInput): Promise<RepositoryScan> {
+  const rootDir = await realpath(resolve(input.rootDir));
+  const changedPaths = [...new Set(input.changedPaths)].sort();
+  const candidateDirectories = new Set<string>(['']);
+
+  for (const path of changedPaths) {
+    validateRelativeInput(path);
+    await assertExistingPrefixInsideRoot(rootDir, path);
+    let current = dirname(path);
+    while (current !== '.' && current !== '') {
+      candidateDirectories.add(normalizeRelative(current));
+      if (candidateDirectories.size > MAX_CANDIDATE_DIRECTORIES) {
+        throw new Error('Repository scan candidate directory limit exceeded.');
+      }
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+
+  const gaps: RepositoryScanGap[] = [];
+  const candidates: CandidateFile[] = [];
+  for (const directory of [...candidateDirectories].sort()) {
+    for (const name of KNOWN_FILES) {
+      const relativePath = directory ? `${directory}/${name}` : name;
+      const candidate = await readKnownFile(rootDir, relativePath, gaps);
+      if (candidate) candidates.push(candidate);
+    }
+  }
+
+  const packageManager = detectPackageManager(candidates);
+  const components: RepositoryComponent[] = [];
+  const commands: DetectedCommand[] = [];
+  for (const candidate of candidates) {
+    switch (candidate.name) {
+      case 'package.json':
+        parsePackage(candidate, packageManager ?? 'npm', components, commands, gaps);
+        break;
+      case 'pyproject.toml':
+        parsePyproject(candidate, components, gaps);
+        break;
+      case 'requirements.txt':
+        addComponent(components, componentFor(candidate, 'python', 'unknown'));
+        break;
+      case 'go.mod':
+        parseGoMod(candidate, components, commands, gaps);
+        break;
+      case 'pom.xml':
+        parsePom(candidate, components, commands, gaps);
+        break;
+      case 'build.gradle':
+      case 'build.gradle.kts':
+        addComponent(components, componentFor(candidate, 'jvm', 'unknown'));
+        addCommand(commands, detected(candidate, 'build', 'gradle', ['build']));
+        addCommand(commands, detected(candidate, 'unit', 'gradle', ['test']));
+        break;
+      default:
+        break;
+    }
+  }
+
+  const relevant = new Set(candidates.map((candidate) => candidate.relative));
+  let oversizedRelevant = false;
+  for (const changedPath of changedPaths) {
+    const file = await inspectRelevantFile(rootDir, changedPath);
+    if (file === 'oversized') oversizedRelevant = true;
+    else if (file) relevant.add(file);
+  }
+  const allRelevant = [...relevant].sort();
+  if (allRelevant.length > MAX_RELEVANT_FILES || oversizedRelevant) {
+    gaps.push({
+      code: 'relevant-files-truncated',
+      detail: `Relevant file context is limited to ${MAX_RELEVANT_FILES} files of at most 256 KiB each.`,
+    });
+  }
+
+  components.sort(compareComponents);
+  commands.sort(compareCommands);
+  const entrypoints: RepositoryScan['entrypoints'] = {};
+  if (components.some((component) => component.role === 'web')) {
+    gaps.push({ code: 'web-entrypoint-unknown', detail: 'Web base URL could not be detected from bounded repository signals.' });
+  }
+  if (components.some((component) => component.role === 'api')) {
+    gaps.push({ code: 'api-entrypoint-unknown', detail: 'API base URL could not be detected from bounded repository signals.' });
+  }
+  if (components.length === 0) {
+    gaps.push({ code: 'component-unknown', detail: 'No supported component manifest was found in changed-path ancestors.' });
+  }
+
+  return {
+    rootDir,
+    ...(packageManager ? { packageManager } : {}),
+    components,
+    commands,
+    entrypoints,
+    relevantFiles: allRelevant.slice(0, MAX_RELEVANT_FILES),
+    gaps: deduplicateGaps(gaps),
+  };
+}
+
+function validateRelativeInput(path: string): void {
+  if (!path || isAbsolute(path) || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')) {
+    throw new Error('Repository changed path must be a non-empty relative path.');
+  }
+  if (path.includes('\\')) throw new Error('Repository changed path must use normalized relative path separators.');
+  const segments = path.split('/');
+  if (segments.some((segment) => segment === '..')) throw new Error('Repository changed path traversal is forbidden.');
+  if (segments.some((segment) => segment === '' || segment === '.' || UNSAFE_SEGMENT.test(segment))) {
+    throw new Error('Repository changed path is not normalized.');
+  }
+}
+
+async function assertExistingPrefixInsideRoot(rootDir: string, relativePath: string): Promise<void> {
+  let candidate = resolve(rootDir, relativePath);
+  assertLexicallyInside(rootDir, candidate);
+  while (candidate !== rootDir) {
+    try {
+      const actual = await realpath(candidate);
+      assertReallyInside(rootDir, actual);
+      return;
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+      candidate = dirname(candidate);
+    }
+  }
+}
+
+async function readKnownFile(rootDir: string, relativePath: string, gaps: RepositoryScanGap[]): Promise<CandidateFile | undefined> {
+  const absolute = resolve(rootDir, relativePath);
+  assertLexicallyInside(rootDir, absolute);
+  try {
+    const metadata = await lstat(absolute);
+    if (metadata.isSymbolicLink()) throw new Error('Repository scan refuses symbolic link manifest candidates.');
+    if (!metadata.isFile()) return undefined;
+    const actual = await realpath(absolute);
+    assertReallyInside(rootDir, actual);
+    if (metadata.size > MAX_MANIFEST_BYTES) {
+      gaps.push({ code: 'manifest-too-large', detail: `Manifest ${relativePath} exceeds the bounded scan size.` });
+      return undefined;
+    }
+    return { absolute: actual, relative: relativePath, name: basename(relativePath), contents: await readFile(actual, 'utf8') };
+  } catch (error) {
+    if (isMissing(error)) return undefined;
+    throw error;
+  }
+}
+
+async function inspectRelevantFile(rootDir: string, relativePath: string): Promise<string | 'oversized' | undefined> {
+  const absolute = resolve(rootDir, relativePath);
+  assertLexicallyInside(rootDir, absolute);
+  try {
+    const metadata = await lstat(absolute);
+    if (metadata.isSymbolicLink()) throw new Error('Repository scan refuses symbolic link relevant files.');
+    if (!metadata.isFile()) return undefined;
+    const actual = await realpath(absolute);
+    assertReallyInside(rootDir, actual);
+    return metadata.size <= MAX_MANIFEST_BYTES ? relativePath : 'oversized';
+  } catch (error) {
+    if (isMissing(error)) return undefined;
+    throw error;
+  }
+}
+
+function detectPackageManager(files: CandidateFile[]): DetectedPackageManager | undefined {
+  const names = new Set(files.map((file) => file.name));
+  if (names.has('pnpm-lock.yaml')) return 'pnpm';
+  if (names.has('yarn.lock')) return 'yarn';
+  if (names.has('package-lock.json') || names.has('package.json')) return 'npm';
+  if (names.has('uv.lock')) return 'uv';
+  if (names.has('pyproject.toml') || names.has('requirements.txt')) return 'pip';
+  if (names.has('go.mod')) return 'go';
+  if (names.has('pom.xml')) return 'maven';
+  if (names.has('build.gradle') || names.has('build.gradle.kts') || names.has('gradlew')) return 'gradle';
+  return undefined;
+}
+
+function parsePackage(
+  candidate: CandidateFile,
+  packageManager: DetectedPackageManager,
+  components: RepositoryComponent[],
+  commands: DetectedCommand[],
+  gaps: RepositoryScanGap[],
+): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate.contents);
+  } catch {
+    malformedGap(gaps, candidate.relative);
+    return;
+  }
+  if (!isRecord(parsed)) {
+    malformedGap(gaps, candidate.relative);
+    return;
+  }
+  const dependencies = { ...recordOfStrings(parsed.dependencies), ...recordOfStrings(parsed.devDependencies) };
+  const framework = detectJsFramework(dependencies);
+  const role = framework ? 'web' : detectApiFramework(dependencies) ? 'api' : 'unknown';
+  const apiFramework = detectApiFramework(dependencies);
+  const engines = recordOfStrings(parsed.engines);
+  const runtime = engines.node ? `node ${engines.node}` : 'node';
+  const root = directoryOf(candidate.relative);
+  const id = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name : root || basename(dirname(candidate.absolute));
+  addComponent(components, {
+    id,
+    root,
+    role,
+    runtime,
+    ...((framework ?? apiFramework) ? { framework: framework ?? apiFramework } : {}),
+  });
+
+  const scripts = recordOfStrings(parsed.scripts);
+  for (const [scriptName, script] of Object.entries(scripts).sort(([left], [right]) => left.localeCompare(right))) {
+    const commandName = classifyScript(scriptName);
+    if (!commandName || commandName === 'dev') continue;
+    const direct = parseSingleCommand(script);
+    const fallbackBin = packageManager === 'pnpm' || packageManager === 'yarn' ? packageManager : 'npm';
+    addCommand(commands, {
+      name: commandName,
+      ...(direct ?? { bin: fallbackBin, args: ['run', scriptName] }),
+      cwd: root,
+      source: `${candidate.relative}#scripts.${scriptName}`,
+    });
+  }
+}
+
+function parsePyproject(candidate: CandidateFile, components: RepositoryComponent[], gaps: RepositoryScanGap[]): void {
+  if (!/^\s*\[(?:project|tool\.)[^\]]*\]/m.test(candidate.contents) || hasUnclosedTomlHeader(candidate.contents)) {
+    malformedGap(gaps, candidate.relative);
+    return;
+  }
+  const root = directoryOf(candidate.relative);
+  const projectName = candidate.contents.match(/^\s*name\s*=\s*["']([^"']+)["']/m)?.[1];
+  const framework = /\b(?:django|fastapi|flask)\b/i.exec(candidate.contents)?.[0]?.toLowerCase();
+  addComponent(components, {
+    id: projectName ?? (root || basename(dirname(candidate.absolute))),
+    root,
+    role: framework ? 'api' : 'unknown',
+    runtime: 'python',
+    ...(framework ? { framework } : {}),
+  });
+}
+
+function parseGoMod(
+  candidate: CandidateFile,
+  components: RepositoryComponent[],
+  commands: DetectedCommand[],
+  gaps: RepositoryScanGap[],
+): void {
+  const moduleName = candidate.contents.match(/^\s*module\s+(\S+)\s*$/m)?.[1];
+  if (!moduleName) {
+    malformedGap(gaps, candidate.relative);
+    return;
+  }
+  const version = candidate.contents.match(/^\s*go\s+(\S+)\s*$/m)?.[1];
+  addComponent(components, {
+    id: moduleName,
+    root: directoryOf(candidate.relative),
+    role: 'unknown',
+    runtime: version ? `go ${version}` : 'go',
+  });
+  addCommand(commands, detected(candidate, 'unit', 'go', ['test', './...']));
+}
+
+function parsePom(
+  candidate: CandidateFile,
+  components: RepositoryComponent[],
+  commands: DetectedCommand[],
+  gaps: RepositoryScanGap[],
+): void {
+  if (!/<project(?:\s|>)/.test(candidate.contents) || !/<\/project>\s*$/.test(candidate.contents)) {
+    malformedGap(gaps, candidate.relative);
+    return;
+  }
+  const artifact = candidate.contents.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1];
+  addComponent(components, {
+    id: artifact ?? (directoryOf(candidate.relative) || basename(dirname(candidate.absolute))),
+    root: directoryOf(candidate.relative),
+    role: 'unknown',
+    runtime: 'jvm',
+  });
+  addCommand(commands, detected(candidate, 'build', 'mvn', ['package']));
+  addCommand(commands, detected(candidate, 'unit', 'mvn', ['test']));
+}
+
+function componentFor(candidate: CandidateFile, runtime: string, role: RepositoryComponent['role']): RepositoryComponent {
+  const root = directoryOf(candidate.relative);
+  return { id: root || basename(dirname(candidate.absolute)), root, role, runtime };
+}
+
+function detected(candidate: CandidateFile, name: DetectedCommandName, bin: string, args: string[]): DetectedCommand {
+  return { name, bin, args, cwd: directoryOf(candidate.relative), source: candidate.relative };
+}
+
+function detectJsFramework(dependencies: Record<string, string>): string | undefined {
+  if ('vue' in dependencies || '@blueking/cli-service' in dependencies) return 'vue';
+  if ('next' in dependencies) return 'next';
+  if ('react' in dependencies) return 'react';
+  if ('@angular/core' in dependencies) return 'angular';
+  return undefined;
+}
+
+function detectApiFramework(dependencies: Record<string, string>): string | undefined {
+  for (const framework of ['fastify', 'express', 'koa', '@nestjs/core']) {
+    if (framework in dependencies) return framework === '@nestjs/core' ? 'nestjs' : framework;
+  }
+  return undefined;
+}
+
+function classifyScript(name: string): DetectedCommandName | undefined {
+  const normalized = name.toLowerCase();
+  if (normalized === 'lint') return 'lint';
+  if (normalized === 'typecheck' || normalized === 'type-check') return 'typecheck';
+  if (normalized === 'build') return 'build';
+  if (normalized === 'test' || normalized === 'unit' || normalized === 'test:unit') return 'unit';
+  if (normalized === 'integration' || normalized === 'test:integration') return 'integration';
+  if (normalized === 'e2e' || normalized === 'test:e2e') return 'e2e';
+  if (normalized === 'dev' || normalized === 'start') return 'dev';
+  return undefined;
+}
+
+function parseSingleCommand(script: string): Pick<DetectedCommand, 'bin' | 'args'> | undefined {
+  const trimmed = script.trim();
+  if (!trimmed || COMPOUND_SHELL.test(trimmed)) return undefined;
+  const tokens: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | undefined;
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const character = trimmed[index] as string;
+    if (quote) {
+      if (character === quote) quote = undefined;
+      else if (character === '\\' && quote === '"') {
+        index += 1;
+        if (index >= trimmed.length) return undefined;
+        current += trimmed[index];
+      } else current += character;
+    } else if (character === '"' || character === "'") quote = character;
+    else if (/\s/.test(character)) {
+      if (current) {
+        tokens.push(current);
+        current = '';
+      }
+    } else if (character === '\\') {
+      index += 1;
+      if (index >= trimmed.length) return undefined;
+      current += trimmed[index];
+    } else current += character;
+  }
+  if (quote) return undefined;
+  if (current) tokens.push(current);
+  const [bin, ...args] = tokens;
+  if (!bin || bin.startsWith('-') || bin.includes('/') || bin.includes('\\')) return undefined;
+  if ([bin, ...args].some((token) => UNSAFE_SEGMENT.test(token))) return undefined;
+  return { bin, args };
+}
+
+function recordOfStrings(value: unknown): Record<string, string> {
+  if (!isRecord(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasUnclosedTomlHeader(contents: string): boolean {
+  return contents.split(/\r?\n/).some((line) => line.trim().startsWith('[') && !line.includes(']'));
+}
+
+function malformedGap(gaps: RepositoryScanGap[], relativePath: string): void {
+  gaps.push({ code: 'manifest-parse-failed', detail: `Unable to parse supported manifest ${relativePath}.` });
+}
+
+function addComponent(components: RepositoryComponent[], component: RepositoryComponent): void {
+  const existing = components.findIndex((item) => item.root === component.root && item.runtime === component.runtime);
+  if (existing === -1) components.push(component);
+}
+
+function addCommand(commands: DetectedCommand[], command: DetectedCommand): void {
+  if (!commands.some((item) => item.name === command.name && item.cwd === command.cwd && item.source === command.source)) commands.push(command);
+}
+
+function directoryOf(relativePath: string): string {
+  const directory = dirname(relativePath);
+  return directory === '.' ? '' : normalizeRelative(directory);
+}
+
+function normalizeRelative(path: string): string {
+  return path.split(sep).join('/');
+}
+
+function assertLexicallyInside(rootDir: string, candidate: string): void {
+  const path = relative(rootDir, candidate);
+  if (path === '..' || path.startsWith(`..${sep}`) || isAbsolute(path)) throw new Error('Repository scan path is outside repository.');
+}
+
+function assertReallyInside(rootDir: string, candidate: string): void {
+  assertLexicallyInside(rootDir, candidate);
+}
+
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === 'ENOENT';
+}
+
+function compareComponents(left: RepositoryComponent, right: RepositoryComponent): number {
+  return left.root.localeCompare(right.root) || left.id.localeCompare(right.id) || left.runtime.localeCompare(right.runtime);
+}
+
+function compareCommands(left: DetectedCommand, right: DetectedCommand): number {
+  return left.name.localeCompare(right.name) || left.cwd.localeCompare(right.cwd) || left.source.localeCompare(right.source);
+}
+
+function deduplicateGaps(gaps: RepositoryScanGap[]): RepositoryScanGap[] {
+  const unique = new Map<string, RepositoryScanGap>();
+  for (const gap of gaps) unique.set(`${gap.code}\u0000${gap.detail}`, gap);
+  return [...unique.values()].sort((left, right) => left.code.localeCompare(right.code) || left.detail.localeCompare(right.detail));
+}
