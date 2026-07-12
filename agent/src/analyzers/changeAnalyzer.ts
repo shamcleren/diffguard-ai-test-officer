@@ -95,6 +95,12 @@ function analyzeChangeByRules(context: CollectedContext): ChangeAnalysis {
     riskReasons.push('涉及上游错误消息归一化，可能泄露内部响应细节或改变调用方错误处理。');
   }
 
+  const recallSignals = ['recall_channels', 'dense', 'bm25', 'rrf'].filter((signal) => fullText.includes(signal));
+  if (recallSignals.length >= 2 && (recallSignals.includes('recall_channels') || recallSignals.includes('rrf'))) {
+    impactedJourneys.add('configure recall channels');
+    riskReasons.push(`涉及召回通道组合与融合语义（${recallSignals.join(', ')}），需要验证选择状态、请求映射和结果展示一致性。`);
+  }
+
   if (hasFrontend && hasBackend) {
     riskReasons.push('同时影响前端展示与后端计算，需要做跨层一致性验证。');
   }
@@ -103,7 +109,7 @@ function analyzeChangeByRules(context: CollectedContext): ChangeAnalysis {
     riskReasons.push(`命中高风险关键词：${highRiskHits.join(', ')}。`);
   }
 
-  const riskLevel: RiskLevel = highRiskHit || (hasFrontend && hasBackend) ? 'high' : 'medium';
+  const riskLevel: RiskLevel = highRiskHit || recallSignals.length >= 2 || (hasFrontend && hasBackend) ? 'high' : 'medium';
 
   return {
     summary: buildSummary({ changedFiles, riskLevel, riskReasons, impactedApis: Array.from(impactedApis), impactedPages: Array.from(impactedPages) }),
@@ -143,7 +149,7 @@ function buildSummary(input: {
 
 function toChangeFile(path: string): ChangeFile {
   const lower = path.toLowerCase();
-  const role = lower.includes('frontend') || lower.endsWith('.tsx') ? 'frontend'
+  const role = lower.includes('frontend') || lower.endsWith('.tsx') || lower.endsWith('.vue') ? 'frontend'
     : lower.includes('backend') || lower.includes('service') || lower.includes('controller') || lower.endsWith('.go') ? 'backend'
     : lower.includes('test') || lower.includes('spec') ? 'test'
     : lower.includes('deploy') || lower.includes('chart') || lower.endsWith('.yaml') ? 'deploy'

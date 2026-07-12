@@ -38,3 +38,20 @@ test('analyzeChange identifies gateway LLM APIs from auth and BKSecAI diffs', as
   assert.ok(analysis.riskReasons.some((reason) => reason.includes('BKSecAI')));
   assert.ok(analysis.riskReasons.some((reason) => reason.includes('错误消息')));
 });
+
+test('analyzeChange classifies Vue files and surfaces generic recall-channel semantic risk', async () => {
+  const analysis = await analyzeChange({
+    diffText: [
+      'diff --git a/src/search-setting/index.vue b/src/search-setting/index.vue',
+      '+ const recall_channels = ["dense", "bm25"]',
+      '+ const score = rrf(denseWeight, bm25Weight)',
+    ].join('\n'),
+    changedPaths: ['src/search-setting/index.vue', 'src/types/search.ts'],
+    rawInput: { contractPath: 'auto', mode: 'dry-run', browserMock: 'deny', outDir: 'reports' },
+  });
+
+  assert.equal(analysis.changedFiles[0]?.role, 'frontend');
+  assert.equal(analysis.riskLevel, 'high');
+  assert.ok(analysis.riskReasons.some((reason) => /recall_channels|dense|bm25|RRF/.test(reason)));
+  assert.ok(analysis.impactedJourneys.some((journey) => /recall/i.test(journey)));
+});
