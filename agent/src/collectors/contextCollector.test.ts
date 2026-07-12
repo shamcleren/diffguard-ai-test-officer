@@ -22,6 +22,7 @@ test('collectContext preserves GitHub pull number and exact checkout metadata', 
       baseSha: 'base-sha',
       headRef: 'feature',
       headSha: 'head-sha',
+      headCloneUrl: 'https://github.com/fork/repo.git',
       validationCommands: [],
     }),
   });
@@ -31,6 +32,7 @@ test('collectContext preserves GitHub pull number and exact checkout metadata', 
   assert.equal(context.source?.baseSha, 'base-sha');
   assert.equal(context.source?.headRef, 'feature');
   assert.equal(context.source?.headSha, 'head-sha');
+  assert.equal(context.source?.headCloneUrl, 'https://github.com/fork/repo.git');
 });
 
 test('collectContext records the local repository root', async () => {
@@ -67,6 +69,7 @@ test('collectContext preserves GitLab merge request checkout metadata', async ()
       baseSha: 'base-sha',
       headRef: 'dev/story',
       headSha: 'head-sha',
+      headCloneUrl: 'https://git.woa.com/fork/bk-aidev.git',
       validationCommands: ['make test'],
     }),
   });
@@ -76,5 +79,6 @@ test('collectContext preserves GitLab merge request checkout metadata', async ()
   assert.equal(context.source?.cloneUrl, 'https://git.woa.com/bkdevtool/bk-aidev.git');
   assert.equal(context.source?.baseRef, '2.2.2');
   assert.equal(context.source?.headRef, 'dev/story');
+  assert.equal(context.source?.headCloneUrl, 'https://git.woa.com/fork/bk-aidev.git');
   assert.deepEqual(context.changedPaths, ['src/gateway/a.py']);
 });

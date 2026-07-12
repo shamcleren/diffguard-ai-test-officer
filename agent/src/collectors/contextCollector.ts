@@ -13,6 +13,7 @@ export interface CollectedContext {
     url?: string;
     title?: string;
     cloneUrl?: string;
+    headCloneUrl?: string;
     repoRoot?: string;
     prNumber?: number;
     mrNumber?: number;
@@ -68,6 +69,7 @@ function toSource(prContext: PullRequestContext): NonNullable<CollectedContext['
       url: prContext.url,
       title: prContext.title,
       cloneUrl: prContext.cloneUrl,
+      headCloneUrl: prContext.headCloneUrl,
       mrNumber: prContext.iid,
       baseRef: prContext.baseRef,
       baseSha: prContext.baseSha,
@@ -82,6 +84,7 @@ function toSource(prContext: PullRequestContext): NonNullable<CollectedContext['
     url: prContext.url,
     title: prContext.title,
     cloneUrl: `https://github.com/${prContext.owner}/${prContext.repo}.git`,
+    headCloneUrl: prContext.headCloneUrl,
     prNumber: prContext.number,
     baseRef: prContext.baseRef,
     baseSha: prContext.baseSha,

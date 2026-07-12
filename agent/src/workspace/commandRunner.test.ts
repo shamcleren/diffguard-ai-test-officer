@@ -124,6 +124,37 @@ test('a process that exits successfully after the deadline is still timed out', 
   }
 });
 
+test('successful root exit waits for and terminates an ignored-stdio grandchild process group', { skip: process.platform === 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-command-drain-'));
+  const pidFile = join(root, 'grandchild.pid');
+  let grandchildPid: number | undefined;
+  const script = [
+    "const { spawn } = require('node:child_process')",
+    "const { writeFileSync } = require('node:fs')",
+    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })",
+    'child.unref()',
+    'writeFileSync(process.argv[1], String(child.pid))',
+  ].join(';');
+  try {
+    const run = createCommandRunner({ approvedRoots: [root] });
+    const result = await run({ bin: process.execPath, args: ['-e', script, pidFile], cwd: root, timeoutMs: 2_000 });
+    grandchildPid = Number.parseInt(await readFile(pidFile, 'utf8'), 10);
+
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.timedOut, undefined);
+    assert.equal(isRunning(grandchildPid), false);
+  } finally {
+    if (grandchildPid && isRunning(grandchildPid)) {
+      try {
+        process.kill(grandchildPid, 'SIGKILL');
+      } catch {
+        // Best-effort test cleanup for the regression's intentionally leaked child.
+      }
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('rejects newlines and NUL bytes in command fields', async () => {
   const root = await mkdtemp(join(tmpdir(), 'diffguard-command-'));
   try {
@@ -131,6 +162,32 @@ test('rejects newlines and NUL bytes in command fields', async () => {
     await assert.rejects(run({ bin: 'node\nunsafe', args: [], cwd: root }), /newline/i);
     await assert.rejects(run({ bin: process.execPath, args: ['bad\0arg'], cwd: root }), /NUL/i);
     await assert.rejects(run({ bin: process.execPath, args: [], cwd: root, env: { 'BAD\nKEY': 'value' } }), /newline/i);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('rejects malformed runtime command shapes before spawning', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-command-shape-'));
+  try {
+    const run = createCommandRunner({ approvedRoots: [root] });
+    await assert.rejects(run({ bin: process.execPath, args: [123] as unknown as string[], cwd: root }), /argument.*string/i);
+    await assert.rejects(run({ bin: process.execPath, args: [], cwd: '' }), /cwd.*non-empty/i);
+    await assert.rejects(run({ bin: process.execPath, args: [], cwd: root, env: { 'BAD=KEY': 'value' } }), /environment name.*=/i);
+    await assert.rejects(run({ bin: process.execPath, args: [], cwd: root, env: { OK: 123 } as unknown as Record<string, string> }), /environment value.*string/i);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('spawn failure rejects with one stable sanitized diagnostic', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-command-spawn-'));
+  try {
+    const run = createCommandRunner({ approvedRoots: [root] });
+    await assert.rejects(
+      run({ bin: join(root, 'missing-executable'), args: [], cwd: root }),
+      /unable to spawn.*missing-executable/i,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -36,7 +36,9 @@ export interface CommandRunnerOptions {
 /**
  * Runs argv-only commands in an owned POSIX process group. The process-tree
  * helper intentionally rejects Windows until an equivalent Job Object based
- * descendant-termination implementation is available.
+ * descendant-termination implementation is available. Cwd is realpath-checked,
+ * but Node spawn accepts a path string, so a concurrent cwd symlink swap remains
+ * a platform-level TOCTOU risk; remote workspaces mitigate it with unique roots.
  */
 export function createCommandRunner(options: CommandRunnerOptions): CommandRunner {
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
@@ -99,6 +101,7 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
           if (timer) clearTimeout(timer);
           if (deadline !== undefined && Date.now() >= deadline) await beginTimeout();
           else if (termination) await termination;
+          else await terminateOwnedProcessTree(child, DEFAULT_TIMEOUT_GRACE_MS);
           const durationMs = Date.now() - startedAt;
           if (settled) return;
           settled = true;
@@ -135,10 +138,23 @@ function mergeDiagnosticEnvironments(
 }
 
 function validateCommandSpec(spec: CommandSpec): void {
+  if (!spec || typeof spec !== 'object') throw new Error('Command spec must be an object.');
+  if (typeof spec.bin !== 'string') throw new Error('Command bin must be a string.');
   validateText(spec.bin, 'Command bin');
   if (!spec.bin) throw new Error('Command bin must not be empty.');
-  spec.args.forEach((arg, index) => validateText(arg, `Command arg ${index}`));
+  if (!Array.isArray(spec.args)) throw new Error('Command args must be an array.');
+  spec.args.forEach((arg, index) => {
+    if (typeof arg !== 'string') throw new Error(`Command argument ${index} must be a string.`);
+    validateText(arg, `Command arg ${index}`);
+  });
+  if (typeof spec.cwd !== 'string' || !spec.cwd) throw new Error('Command cwd must be a non-empty string.');
+  validateText(spec.cwd, 'Command cwd');
+  if (spec.env !== undefined && (typeof spec.env !== 'object' || spec.env === null || Array.isArray(spec.env))) {
+    throw new Error('Command env must be an object.');
+  }
   for (const [key, value] of Object.entries(spec.env ?? {})) {
+    if (!key || key.includes('=')) throw new Error('Environment name must be non-empty and must not contain =.');
+    if (typeof value !== 'string') throw new Error(`Environment value for ${key} must be a string.`);
     validateText(key, 'Environment name');
     validateText(value, `Environment value for ${key}`);
   }

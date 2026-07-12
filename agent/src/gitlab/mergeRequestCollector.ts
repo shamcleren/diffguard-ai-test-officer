@@ -13,6 +13,7 @@ export interface GitLabMergeRequestContext {
   requirementText: string;
   diffText: string;
   cloneUrl: string;
+  headCloneUrl?: string;
   baseRef?: string;
   baseSha?: string;
   headRef?: string;
@@ -76,6 +77,7 @@ interface FetchMergeRequestResult {
   details: GitLabMergeRequestSummary;
   changesResponse?: GitLabMergeRequestChangesResponse;
   cloneUrl?: string;
+  headCloneUrl?: string;
 }
 
 interface GitCommandResult {
@@ -106,7 +108,7 @@ export async function collectGitLabMergeRequest(
     ?? process.env.GONGFENG_TOKEN
     ?? process.env.GONGFENG_PRIVATE_TOKEN
     ?? process.env.PRIVATE_TOKEN;
-  const { details, changesResponse, cloneUrl } = await fetchMergeRequestWithFallback({
+  const { details, changesResponse, cloneUrl, headCloneUrl } = await fetchMergeRequestWithFallback({
     apiBaseUrls,
     projectPath: parsed.projectPath,
     iid: parsed.iid,
@@ -148,6 +150,7 @@ export async function collectGitLabMergeRequest(
     requirementText: description ? `# GitLab MR !${parsed.iid}: ${title}\n\n${description}` : `# GitLab MR !${parsed.iid}: ${title}`,
     diffText,
     cloneUrl: resolvedCloneUrl,
+    headCloneUrl,
     baseRef,
     baseSha,
     headRef,
@@ -177,7 +180,8 @@ async function fetchMergeRequestWithFallback(input: {
         input.fetchImpl,
         input.token,
       );
-      return { details, changesResponse };
+      const headCloneUrl = await fetchSourceProjectCloneUrl(apiBaseUrl, details, input.fetchImpl, input.token);
+      return { details, changesResponse, headCloneUrl };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       errors.push(message);
@@ -231,12 +235,29 @@ async function fetchMergeRequestFromProjectList(input: {
     fetchImpl: input.fetchImpl,
     token: input.token,
   });
+  const headCloneUrl = await fetchSourceProjectCloneUrl(input.apiBaseUrl, details, input.fetchImpl, input.token);
 
   return {
     details,
     changesResponse,
     cloneUrl: project.https_url_to_repo ?? project.http_url_to_repo ?? project.ssh_url_to_repo,
+    headCloneUrl,
   };
+}
+
+async function fetchSourceProjectCloneUrl(
+  apiBaseUrl: string,
+  details: GitLabMergeRequestSummary,
+  fetchImpl: typeof fetch,
+  token?: string,
+): Promise<string | undefined> {
+  if (!details.source_project_id) return undefined;
+  const project = await fetchJson<GitLabProjectSummary>(
+    `${apiBaseUrl}/projects/${encodeURIComponent(String(details.source_project_id))}`,
+    fetchImpl,
+    token,
+  );
+  return project.https_url_to_repo ?? project.ssh_url_to_repo;
 }
 
 async function resolveProjectFromSearch(input: {

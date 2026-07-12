@@ -11,6 +11,7 @@ export interface GitHubPullRequestContext {
   diffText: string;
   baseRef?: string;
   baseSha?: string;
+  headCloneUrl?: string;
   headRef?: string;
   headSha?: string;
   validationCommands: string[];
@@ -35,6 +36,9 @@ interface PullRequestSummary {
   head?: {
     ref?: string;
     sha?: string;
+    repo?: {
+      clone_url?: string;
+    };
   };
 }
 
@@ -46,6 +50,9 @@ interface GitHubCliPullRequestSummary {
   baseRefOid?: string;
   headRefName?: string;
   headRefOid?: string;
+  headRepository?: {
+    nameWithOwner?: string;
+  };
 }
 
 export async function collectGitHubPullRequest(
@@ -84,6 +91,7 @@ export async function collectGitHubPullRequest(
     diffText,
     baseRef: details.base?.ref,
     baseSha: details.base?.sha,
+    headCloneUrl: details.head?.repo?.clone_url,
     headRef: details.head?.ref,
     headSha: details.head?.sha,
     validationCommands,
@@ -106,6 +114,11 @@ async function fetchPullDetailsWithGh(
     head: {
       ref: details.headRefName,
       sha: details.headRefOid,
+      repo: {
+        clone_url: details.headRepository?.nameWithOwner
+          ? `https://github.com/${details.headRepository.nameWithOwner}.git`
+          : undefined,
+      },
     },
   };
 }
@@ -231,7 +244,7 @@ function ghPrViewJson(url: string): Promise<GitHubCliPullRequestSummary> {
       'view',
       url,
       '--json',
-      'title,body,baseRefName,baseRefOid,headRefName,headRefOid,number',
+      'title,body,baseRefName,baseRefOid,headRefName,headRefOid,headRepository,number',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';

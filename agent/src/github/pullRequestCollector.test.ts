@@ -39,7 +39,7 @@ test('collectGitHubPullRequest accepts a concrete pull request URL', async () =>
             '```',
           ].join('\n'),
           base: { ref: 'master', sha: 'base-sha' },
-          head: { ref: 'fix-query', sha: 'head-sha' },
+          head: { ref: 'fix-query', sha: 'head-sha', repo: { clone_url: 'https://github.com/fork/bkmonitor-datalink.git' } },
         });
       }
       return textResponse('diff --git a/a.go b/a.go\n');
@@ -54,6 +54,7 @@ test('collectGitHubPullRequest accepts a concrete pull request URL', async () =>
   assert.equal(result.baseSha, 'base-sha');
   assert.equal(result.headRef, 'fix-query');
   assert.equal(result.headSha, 'head-sha');
+  assert.equal(result.headCloneUrl, 'https://github.com/fork/bkmonitor-datalink.git');
   assert.deepEqual(result.validationCommands, [
     'git diff --check',
     'cd pkg/bkmonitorbeat && go test ./tasks ./tasks/selfstats ./tasks/dmesg',

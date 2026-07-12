@@ -27,6 +27,7 @@ test('collectGitLabMergeRequest reads merge request metadata and diff from GitLa
           ].join('\n'),
           source_branch: 'dev/1070093903135652903-bkaisec-sensitive-switch',
           target_branch: '2.2.2',
+          source_project_id: 202,
           sha: 'head-sha',
           diff_refs: {
             base_sha: 'base-sha',
@@ -34,6 +35,10 @@ test('collectGitLabMergeRequest reads merge request metadata and diff from GitLa
             start_sha: 'target-sha',
           },
         });
+      }
+
+      if (String(url).endsWith('/projects/202')) {
+        return jsonResponse({ id: 202, path_with_namespace: 'fork/bk-aidev', https_url_to_repo: 'https://git.woa.com/fork/bk-aidev.git' });
       }
 
       return jsonResponse({
@@ -56,6 +61,7 @@ test('collectGitLabMergeRequest reads merge request metadata and diff from GitLa
   assert.equal(result.headRef, 'dev/1070093903135652903-bkaisec-sensitive-switch');
   assert.equal(result.baseSha, 'base-sha');
   assert.equal(result.headSha, 'head-sha');
+  assert.equal(result.headCloneUrl, 'https://git.woa.com/fork/bk-aidev.git');
   assert.match(result.diffText, /diff --git a\/src\/gateway\/aidev_gateway\/services\.py b\/src\/gateway\/aidev_gateway\/services\.py/);
   assert.match(result.requirementText, /GitLab MR !505/);
   assert.deepEqual(result.validationCommands, ['make test path=./tests/test_gateway_server_utils.py']);
