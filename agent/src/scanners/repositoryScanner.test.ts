@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { scanRepository } from './repositoryScanner.js';
+import { REPOSITORY_SCAN_LIMITS, scanRepository } from './repositoryScanner.js';
 
 async function makeFixture(t: test.TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'repository-scan-'));
@@ -77,14 +77,20 @@ test('uses package-manager argv for compound scripts and never executes them', a
       lint: `eslint src && touch ${marker}`,
       test: 'vitest run',
       'test:integration': 'node integration.mjs | tee output.log',
+      build: 'NODE_ENV=production vite build',
+      typecheck: 'sh -c "tsc --noEmit"',
+      e2e: 'playwright test --grep "checkout flow"',
     },
   }));
 
   const scan = await scanRepository({ rootDir: fixture.root, changedPaths: ['package.json'] });
 
   assert.deepEqual(scan.commands.map(({ name, bin, args }) => ({ name, bin, args })), [
+    { name: 'build', bin: 'npm', args: ['run', 'build'] },
+    { name: 'e2e', bin: 'playwright', args: ['test', '--grep', 'checkout flow'] },
     { name: 'integration', bin: 'npm', args: ['run', 'test:integration'] },
     { name: 'lint', bin: 'npm', args: ['run', 'lint'] },
+    { name: 'typecheck', bin: 'npm', args: ['run', 'typecheck'] },
     { name: 'unit', bin: 'vitest', args: ['run'] },
   ]);
   await assert.rejects(readFile(marker), /ENOENT/);
@@ -139,4 +145,51 @@ test('sorts and bounds relevant files deterministically', async (t) => {
   assert.ok(!first.relevantFiles.includes('src/oversized.ts'));
   assert.deepEqual(first.relevantFiles, second.relevantFiles);
   assert.ok(first.gaps.some((gap) => gap.code === 'relevant-files-truncated'));
+});
+
+test('bounds changed paths and candidate probes with deterministic gaps', async (t) => {
+  const fixture = await makeFixture(t);
+  const changedPaths = Array.from(
+    { length: REPOSITORY_SCAN_LIMITS.changedPaths + 7 },
+    (_, index) => `component-${String(index).padStart(4, '0')}/src/file.ts`,
+  );
+
+  const first = await scanRepository({ rootDir: fixture.root, changedPaths });
+  const second = await scanRepository({ rootDir: fixture.root, changedPaths: [...changedPaths].reverse() });
+
+  assert.deepEqual(first, second);
+  assert.ok(first.gaps.some((gap) => gap.code === 'changed-paths-truncated'));
+  assert.ok(first.gaps.some((gap) => gap.code === 'manifest-candidates-truncated'));
+});
+
+test('bounds aggregate manifest bytes before reading and keeps sorting deterministic', async (t) => {
+  const fixture = await makeFixture(t);
+  const paddingSize = Math.min(
+    REPOSITORY_SCAN_LIMITS.manifestBytes - 1_024,
+    Math.floor(REPOSITORY_SCAN_LIMITS.aggregateManifestBytes / 3) + 1_024,
+  );
+  const manifest = `${JSON.stringify({ name: 'bounded', scripts: { build: 'vite build' } })}${' '.repeat(paddingSize)}`;
+  await fixture.write('package.json', manifest);
+  await fixture.write('a/package.json', manifest);
+  await fixture.write('b/package.json', manifest);
+
+  const first = await scanRepository({ rootDir: fixture.root, changedPaths: ['b/src/file.ts', 'a/src/file.ts'] });
+  const second = await scanRepository({ rootDir: fixture.root, changedPaths: ['a/src/file.ts', 'b/src/file.ts'] });
+
+  assert.deepEqual(first, second);
+  assert.ok(first.gaps.some((gap) => gap.code === 'manifest-bytes-truncated'));
+  assert.ok(first.relevantFiles.length < 3);
+});
+
+test('manifest candidate symlinks cannot bypass bounded reads', async (t) => {
+  const fixture = await makeFixture(t);
+  const outside = await mkdtemp(join(tmpdir(), 'repository-scan-manifest-outside-'));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await writeFile(join(outside, 'package.json'), JSON.stringify({ scripts: { build: 'touch escaped' } }));
+  await symlink(join(outside, 'package.json'), join(fixture.root, 'package.json'));
+
+  await assert.rejects(
+    scanRepository({ rootDir: fixture.root, changedPaths: ['src/file.ts'] }),
+    /symbolic link/,
+  );
 });

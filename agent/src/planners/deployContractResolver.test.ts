@@ -106,7 +106,7 @@ test('rejects unsafe YAML object keys, aliases, and unexpected types', async (t)
 
   await assert.rejects(resolveDeployContract('prototype.yaml', scan(fixture.root)), /unsafe key/);
   await assert.rejects(resolveDeployContract('aliases.yaml', scan(fixture.root)), /alias|YAML/i);
-  await assert.rejects(resolveDeployContract('wrong.yaml', scan(fixture.root)), /app must be an object/);
+  await assert.rejects(resolveDeployContract('wrong.yaml', scan(fixture.root)), /app: invalid_type/);
   assert.equal(({} as { polluted?: boolean }).polluted, undefined);
 });
 
@@ -120,3 +120,44 @@ test('reports malformed YAML without leaking source contents', async (t) => {
   );
 });
 
+test('rejects unknown and invalid nested contract fields after overlay', async (t) => {
+  const fixture = await makeFixture(t);
+  const probes: Array<[string, string, RegExp]> = [
+    ['unknown.yaml', 'app:\n  name: safe\nunknownField: true\n', /unknownField|unknown field/],
+    ['deploy.yaml', 'deploy:\n  type: 7\n', /deploy\.type/],
+    ['health.yaml', 'healthCheck:\n  url: ""\n', /healthCheck/],
+    ['entrypoint.yaml', 'entrypoints:\n  web:\n    baseUrl: ""\n', /entrypoints\.web\.baseUrl/],
+    ['detection.yaml', 'project:\n  detection:\n    commands: []\n', /project\.detection\.commands|unknown field/],
+  ];
+  for (const [name, yaml, expected] of probes) {
+    await fixture.write(name, yaml);
+    await assert.rejects(resolveDeployContract(name, scan(fixture.root)), expected);
+  }
+});
+
+test('legacy explicit contract still requires an API or web entrypoint while health is optional', async (t) => {
+  const fixture = await makeFixture(t);
+  const withoutEntrypoint = await fixture.write('without-entrypoint.yaml', [
+    'app:',
+    '  name: legacy',
+    '  repoRoot: .',
+    'deploy:',
+    '  type: existing-service',
+    'entrypoints: {}',
+  ].join('\n'));
+  const withEntrypoint = await fixture.write('with-entrypoint.yaml', [
+    'app:',
+    '  name: legacy',
+    '  repoRoot: .',
+    'deploy:',
+    '  type: existing-service',
+    'entrypoints:',
+    '  api:',
+    '    baseUrl: https://api.example.test',
+  ].join('\n'));
+
+  await assert.rejects(resolveDeployContract(withoutEntrypoint), /entrypoints\.api or entrypoints\.web/);
+  const contract = await resolveDeployContract(withEntrypoint);
+  assert.equal(contract.healthCheck, undefined);
+  assert.equal(contract.entrypoints.api?.baseUrl, 'https://api.example.test');
+});

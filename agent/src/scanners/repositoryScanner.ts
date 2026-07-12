@@ -1,4 +1,5 @@
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 export type DetectedCommandName = 'lint' | 'typecheck' | 'build' | 'unit' | 'integration' | 'e2e' | 'dev';
@@ -61,11 +62,24 @@ const KNOWN_FILES = [
   'jest.config.js',
   'pytest.ini',
 ] as const;
-const MAX_MANIFEST_BYTES = 256 * 1024;
-const MAX_RELEVANT_FILES = 40;
-const MAX_CANDIDATE_DIRECTORIES = 256;
-const COMPOUND_SHELL = /(?:&&|\|\||[|;&<>`\n\r]|\$\(|\$\{|\*|\?)/;
+export const REPOSITORY_SCAN_LIMITS = Object.freeze({
+  changedPaths: 128,
+  manifestCandidates: 512,
+  manifestBytes: 256 * 1024,
+  aggregateManifestBytes: 512 * 1024,
+  relevantFiles: 40,
+  pathCharacters: 4_096,
+  pathSegments: 64,
+});
+const COMPOUND_SHELL = /(?:&&|\|\||[|;&<>`()\n\r]|\$|\*|\?|^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=)/;
 const UNSAFE_SEGMENT = /[\u0000\r\n]/;
+const SHELL_LAUNCHERS = new Set([
+  '.', 'alias', 'bash', 'builtin', 'cd', 'cmd', 'cmd.exe', 'command', 'cross-env',
+  'declare', 'doas', 'env', 'eval', 'exec', 'export', 'fish', 'local', 'nice', 'nohup',
+  'powershell', 'powershell.exe', 'pwsh', 'read', 'readonly', 'return', 'set', 'sh',
+  'shift', 'source', 'sudo', 'time', 'timeout', 'trap', 'typeset', 'ulimit', 'umask',
+  'unalias', 'unset', 'wait', 'zsh',
+]);
 
 interface CandidateFile {
   absolute: string;
@@ -76,7 +90,15 @@ interface CandidateFile {
 
 export async function scanRepository(input: ScanRepositoryInput): Promise<RepositoryScan> {
   const rootDir = await realpath(resolve(input.rootDir));
-  const changedPaths = [...new Set(input.changedPaths)].sort();
+  const gaps: RepositoryScanGap[] = [];
+  const allChangedPaths = [...new Set(input.changedPaths)].sort();
+  const changedPaths = allChangedPaths.slice(0, REPOSITORY_SCAN_LIMITS.changedPaths);
+  if (allChangedPaths.length > changedPaths.length) {
+    gaps.push({
+      code: 'changed-paths-truncated',
+      detail: `Changed-path scanning is limited to the first ${REPOSITORY_SCAN_LIMITS.changedPaths} sorted unique paths.`,
+    });
+  }
   const candidateDirectories = new Set<string>(['']);
 
   for (const path of changedPaths) {
@@ -85,23 +107,33 @@ export async function scanRepository(input: ScanRepositoryInput): Promise<Reposi
     let current = dirname(path);
     while (current !== '.' && current !== '') {
       candidateDirectories.add(normalizeRelative(current));
-      if (candidateDirectories.size > MAX_CANDIDATE_DIRECTORIES) {
-        throw new Error('Repository scan candidate directory limit exceeded.');
-      }
       const parent = dirname(current);
       if (parent === current) break;
       current = parent;
     }
   }
 
-  const gaps: RepositoryScanGap[] = [];
   const candidates: CandidateFile[] = [];
-  for (const directory of [...candidateDirectories].sort()) {
-    for (const name of KNOWN_FILES) {
-      const relativePath = directory ? `${directory}/${name}` : name;
-      const candidate = await readKnownFile(rootDir, relativePath, gaps);
-      if (candidate) candidates.push(candidate);
-    }
+  const allCandidatePaths = [...candidateDirectories]
+    .flatMap((directory) => KNOWN_FILES.map((name) => directory ? `${directory}/${name}` : name))
+    .sort(compareCandidatePaths);
+  const candidatePaths = allCandidatePaths.slice(0, REPOSITORY_SCAN_LIMITS.manifestCandidates);
+  if (allCandidatePaths.length > candidatePaths.length) {
+    gaps.push({
+      code: 'manifest-candidates-truncated',
+      detail: `Manifest probing is limited to the first ${REPOSITORY_SCAN_LIMITS.manifestCandidates} sorted candidate paths.`,
+    });
+  }
+  let aggregateManifestBytes = 0;
+  for (const relativePath of candidatePaths) {
+    const read = await readKnownFile(
+      rootDir,
+      relativePath,
+      REPOSITORY_SCAN_LIMITS.aggregateManifestBytes - aggregateManifestBytes,
+      gaps,
+    );
+    aggregateManifestBytes += read.bytesRead;
+    if (read.candidate) candidates.push(read.candidate);
   }
 
   const packageManager = detectPackageManager(candidates);
@@ -143,10 +175,10 @@ export async function scanRepository(input: ScanRepositoryInput): Promise<Reposi
     else if (file) relevant.add(file);
   }
   const allRelevant = [...relevant].sort();
-  if (allRelevant.length > MAX_RELEVANT_FILES || oversizedRelevant) {
+  if (allRelevant.length > REPOSITORY_SCAN_LIMITS.relevantFiles || oversizedRelevant) {
     gaps.push({
       code: 'relevant-files-truncated',
-      detail: `Relevant file context is limited to ${MAX_RELEVANT_FILES} files of at most 256 KiB each.`,
+      detail: `Relevant file context is limited to ${REPOSITORY_SCAN_LIMITS.relevantFiles} files of at most 256 KiB each.`,
     });
   }
 
@@ -169,7 +201,7 @@ export async function scanRepository(input: ScanRepositoryInput): Promise<Reposi
     components,
     commands,
     entrypoints,
-    relevantFiles: allRelevant.slice(0, MAX_RELEVANT_FILES),
+    relevantFiles: allRelevant.slice(0, REPOSITORY_SCAN_LIMITS.relevantFiles),
     gaps: deduplicateGaps(gaps),
   };
 }
@@ -180,6 +212,9 @@ function validateRelativeInput(path: string): void {
   }
   if (path.includes('\\')) throw new Error('Repository changed path must use normalized relative path separators.');
   const segments = path.split('/');
+  if (path.length > REPOSITORY_SCAN_LIMITS.pathCharacters || segments.length > REPOSITORY_SCAN_LIMITS.pathSegments) {
+    throw new Error('Repository changed path exceeds the bounded path shape.');
+  }
   if (segments.some((segment) => segment === '..')) throw new Error('Repository changed path traversal is forbidden.');
   if (segments.some((segment) => segment === '' || segment === '.' || UNSAFE_SEGMENT.test(segment))) {
     throw new Error('Repository changed path is not normalized.');
@@ -201,24 +236,59 @@ async function assertExistingPrefixInsideRoot(rootDir: string, relativePath: str
   }
 }
 
-async function readKnownFile(rootDir: string, relativePath: string, gaps: RepositoryScanGap[]): Promise<CandidateFile | undefined> {
+async function readKnownFile(
+  rootDir: string,
+  relativePath: string,
+  remainingAggregateBytes: number,
+  gaps: RepositoryScanGap[],
+): Promise<{ candidate?: CandidateFile; bytesRead: number }> {
   const absolute = resolve(rootDir, relativePath);
   assertLexicallyInside(rootDir, absolute);
   try {
     const metadata = await lstat(absolute);
     if (metadata.isSymbolicLink()) throw new Error('Repository scan refuses symbolic link manifest candidates.');
-    if (!metadata.isFile()) return undefined;
+    if (!metadata.isFile()) return { bytesRead: 0 };
     const actual = await realpath(absolute);
     assertReallyInside(rootDir, actual);
-    if (metadata.size > MAX_MANIFEST_BYTES) {
-      gaps.push({ code: 'manifest-too-large', detail: `Manifest ${relativePath} exceeds the bounded scan size.` });
-      return undefined;
+    const handle = await open(actual, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const openedMetadata = await handle.stat();
+      if (!openedMetadata.isFile()) return { bytesRead: 0 };
+      if (openedMetadata.size > REPOSITORY_SCAN_LIMITS.manifestBytes) {
+        gaps.push({ code: 'manifest-too-large', detail: `Manifest ${relativePath} exceeds the bounded scan size.` });
+        return { bytesRead: 0 };
+      }
+      if (openedMetadata.size > remainingAggregateBytes) {
+        gaps.push({
+          code: 'manifest-bytes-truncated',
+          detail: `Manifest content scanning is limited to ${REPOSITORY_SCAN_LIMITS.aggregateManifestBytes} aggregate bytes.`,
+        });
+        return { bytesRead: 0 };
+      }
+      const read = await readOpenedFile(handle, openedMetadata.size);
+      return {
+        candidate: { absolute: actual, relative: relativePath, name: basename(relativePath), contents: read.contents },
+        bytesRead: read.bytesRead,
+      };
+    } finally {
+      await handle.close();
     }
-    return { absolute: actual, relative: relativePath, name: basename(relativePath), contents: await readFile(actual, 'utf8') };
   } catch (error) {
-    if (isMissing(error)) return undefined;
+    if (isMissing(error)) return { bytesRead: 0 };
+    if (isErrno(error, 'ELOOP')) throw new Error('Repository scan refuses symbolic link manifest candidates.');
     throw error;
   }
+}
+
+async function readOpenedFile(handle: Awaited<ReturnType<typeof open>>, size: number): Promise<{ contents: string; bytesRead: number }> {
+  const buffer = Buffer.alloc(size);
+  let offset = 0;
+  while (offset < size) {
+    const { bytesRead } = await handle.read(buffer, offset, size - offset, offset);
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+  }
+  return { contents: buffer.subarray(0, offset).toString('utf8'), bytesRead: offset };
 }
 
 async function inspectRelevantFile(rootDir: string, relativePath: string): Promise<string | 'oversized' | undefined> {
@@ -230,7 +300,7 @@ async function inspectRelevantFile(rootDir: string, relativePath: string): Promi
     if (!metadata.isFile()) return undefined;
     const actual = await realpath(absolute);
     assertReallyInside(rootDir, actual);
-    return metadata.size <= MAX_MANIFEST_BYTES ? relativePath : 'oversized';
+    return metadata.size <= REPOSITORY_SCAN_LIMITS.manifestBytes ? relativePath : 'oversized';
   } catch (error) {
     if (isMissing(error)) return undefined;
     throw error;
@@ -425,6 +495,7 @@ function parseSingleCommand(script: string): Pick<DetectedCommand, 'bin' | 'args
   if (current) tokens.push(current);
   const [bin, ...args] = tokens;
   if (!bin || bin.startsWith('-') || bin.includes('/') || bin.includes('\\')) return undefined;
+  if (SHELL_LAUNCHERS.has(bin.toLowerCase()) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(bin)) return undefined;
   if ([bin, ...args].some((token) => UNSAFE_SEGMENT.test(token))) return undefined;
   return { bin, args };
 }
@@ -474,7 +545,11 @@ function assertReallyInside(rootDir: string, candidate: string): void {
 }
 
 function isMissing(error: unknown): boolean {
-  return error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === 'ENOENT';
+  return isErrno(error, 'ENOENT');
+}
+
+function isErrno(error: unknown, code: string): boolean {
+  return error instanceof Error && 'code' in error && (error as NodeJS.ErrnoException).code === code;
 }
 
 function compareComponents(left: RepositoryComponent, right: RepositoryComponent): number {
@@ -483,6 +558,10 @@ function compareComponents(left: RepositoryComponent, right: RepositoryComponent
 
 function compareCommands(left: DetectedCommand, right: DetectedCommand): number {
   return left.name.localeCompare(right.name) || left.cwd.localeCompare(right.cwd) || left.source.localeCompare(right.source);
+}
+
+function compareCandidatePaths(left: string, right: string): number {
+  return left.split('/').length - right.split('/').length || left.localeCompare(right);
 }
 
 function deduplicateGaps(gaps: RepositoryScanGap[]): RepositoryScanGap[] {

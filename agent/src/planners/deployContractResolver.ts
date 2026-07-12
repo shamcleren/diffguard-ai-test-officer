@@ -1,6 +1,7 @@
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import YAML from 'yaml';
+import { z } from 'zod';
 import type { DeployContract } from '../types.js';
 import type { RepositoryScan, RepositoryScanGap } from '../scanners/repositoryScanner.js';
 
@@ -9,6 +10,96 @@ const MAX_YAML_ALIASES = 20;
 const MAX_OBJECT_NODES = 2_000;
 const MAX_OBJECT_DEPTH = 20;
 const UNSAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+const nonEmptyString = z.string().trim().min(1);
+// These extension maps intentionally allow project-specific keys; every other contract object is strict.
+const stringRecord = z.record(z.unknown());
+
+const appSchema = z.object({
+  name: nonEmptyString,
+  repoRoot: nonEmptyString,
+  languageHint: nonEmptyString.optional(),
+}).strict();
+const deploySchema = z.object({
+  type: nonEmptyString,
+  chartPath: nonEmptyString.optional(),
+  valuesFile: nonEmptyString.optional(),
+  namespacePrefix: nonEmptyString.optional(),
+  localFallback: nonEmptyString.optional(),
+}).strict();
+const healthCheckSchema = z.object({
+  url: nonEmptyString,
+  timeoutSeconds: z.number().finite().int().positive(),
+}).strict();
+const endpointSchema = z.object({ baseUrl: nonEmptyString }).strict();
+const entrypointsSchema = z.object({ web: endpointSchema.optional(), api: endpointSchema.optional() }).strict();
+const detectedCommandSchema = z.object({
+  name: z.enum(['lint', 'typecheck', 'build', 'unit', 'integration', 'e2e', 'dev']),
+  bin: nonEmptyString,
+  args: z.array(z.string()),
+  cwd: z.string(),
+  source: nonEmptyString,
+}).strict();
+const componentSchema = z.object({
+  id: nonEmptyString,
+  root: z.string(),
+  role: z.enum(['web', 'api', 'worker', 'library', 'unknown']),
+  runtime: nonEmptyString,
+  framework: nonEmptyString.optional(),
+}).strict();
+const detectionSchema = z.object({
+  enabled: z.boolean().optional(),
+  confidenceThreshold: z.number().finite().min(0).max(1).optional(),
+  overrides: stringRecord.optional(),
+  packageManager: z.enum(['npm', 'pnpm', 'yarn', 'uv', 'pip', 'go', 'maven', 'gradle']).optional(),
+  components: z.array(componentSchema).optional(),
+  commands: z.array(detectedCommandSchema).optional(),
+  relevantFiles: z.array(z.string()).optional(),
+}).strict();
+const projectSchema = z.object({ detection: detectionSchema.optional() }).strict();
+const observabilitySchema = z.object({
+  enabled: z.boolean().optional(),
+  propagationHeaders: z.array(nonEmptyString).optional(),
+  logQuery: stringRecord.optional(),
+  traceQuery: stringRecord.optional(),
+}).strict();
+const dependencySchema = z.object({
+  mode: z.enum(['mock', 'real']),
+  provider: nonEmptyString.optional(),
+  baseUrl: nonEmptyString.optional(),
+  mappings: nonEmptyString.optional(),
+}).strict();
+const gapSchema = z.object({ code: nonEmptyString, detail: nonEmptyString }).strict();
+
+const deployContractSchema: z.ZodType<DeployContract> = z.object({
+  app: appSchema,
+  deploy: deploySchema,
+  healthCheck: healthCheckSchema.optional(),
+  entrypoints: entrypointsSchema,
+  project: projectSchema.optional(),
+  verificationGaps: z.array(gapSchema).optional(),
+  observability: observabilitySchema.optional(),
+  dependencies: z.record(dependencySchema).optional(),
+  seed: z.object({ command: nonEmptyString.optional() }).strict().optional(),
+  test: stringRecord.optional(),
+}).strict();
+
+const explicitDetectionSchema = z.object({
+  enabled: z.boolean().optional(),
+  confidenceThreshold: z.number().finite().min(0).max(1).optional(),
+  overrides: stringRecord.optional(),
+}).strict();
+const explicitOverlaySchema = z.object({
+  app: appSchema.partial().optional(),
+  deploy: deploySchema.partial().optional(),
+  healthCheck: healthCheckSchema.optional(),
+  entrypoints: entrypointsSchema.partial().optional(),
+  project: z.object({ detection: explicitDetectionSchema.optional() }).strict().optional(),
+  observability: observabilitySchema.optional(),
+  dependencies: z.record(dependencySchema).optional(),
+  seed: z.object({ command: nonEmptyString.optional() }).strict().optional(),
+  test: stringRecord.optional(),
+}).strict();
+type ExplicitContractOverlay = z.infer<typeof explicitOverlaySchema>;
 
 export async function resolveDeployContract(path: string, scan?: RepositoryScan): Promise<DeployContract> {
   if (!scan) return resolveLegacyContract(path);
@@ -16,31 +107,19 @@ export async function resolveDeployContract(path: string, scan?: RepositoryScan)
   if (path === 'auto') return detected;
 
   const parsed = await loadContractYaml(path, scan.rootDir);
-  validateExplicitContract(parsed);
-  return overlayContract(detected, parsed);
+  return overlayContract(detected, parseExplicitOverlay(parsed));
 }
 
 async function resolveLegacyContract(path: string): Promise<DeployContract> {
-  const text = await readFile(path, 'utf-8');
-  let parsed: unknown;
-  try {
-    parsed = YAML.parse(text, { maxAliasCount: MAX_YAML_ALIASES });
-  } catch {
-    throw new Error('Unable to parse deploy contract YAML.');
+  const parsed = await parseYamlText(await readFile(path, 'utf8'));
+  const contract = parseDeployContract(parsed);
+  if (!contract.entrypoints.api?.baseUrl && !contract.entrypoints.web?.baseUrl) {
+    throw new Error('Deploy contract requires entrypoints.api or entrypoints.web.');
   }
-  assertSafeYamlObject(parsed);
-  if (!isRecord(parsed)) throw new Error('Deploy contract YAML must contain an object.');
-  validateExplicitContract(parsed);
-  const contract = parsed as unknown as DeployContract;
-  if (!contract.app?.name) throw new Error('ai-test.yaml 缺少 app.name');
   return contract;
 }
 
 function detectedContract(scan: RepositoryScan): DeployContract {
-  const entrypoints: DeployContract['entrypoints'] = {
-    ...(scan.entrypoints.web ? { web: { baseUrl: scan.entrypoints.web } } : {}),
-    ...(scan.entrypoints.api ? { api: { baseUrl: scan.entrypoints.api } } : {}),
-  };
   const gaps = [...scan.gaps];
   if (!scan.entrypoints.web && scan.components.some((component) => component.role === 'web')) {
     addGap(gaps, { code: 'web-entrypoint-unknown', detail: 'Web base URL requires explicit deployment configuration.' });
@@ -50,10 +129,13 @@ function detectedContract(scan: RepositoryScan): DeployContract {
   }
   addGap(gaps, { code: 'health-check-unknown', detail: 'Health check URL requires explicit deployment configuration.' });
 
-  return {
+  return parseDeployContract({
     app: { name: basename(scan.rootDir) || 'detected-project', repoRoot: scan.rootDir },
     deploy: { type: 'auto' },
-    entrypoints,
+    entrypoints: {
+      ...(scan.entrypoints.web ? { web: { baseUrl: scan.entrypoints.web } } : {}),
+      ...(scan.entrypoints.api ? { api: { baseUrl: scan.entrypoints.api } } : {}),
+    },
     project: {
       detection: {
         enabled: true,
@@ -64,7 +146,7 @@ function detectedContract(scan: RepositoryScan): DeployContract {
       },
     },
     verificationGaps: sortGaps(gaps),
-  };
+  });
 }
 
 async function loadContractYaml(path: string, rootDir: string): Promise<Record<string, unknown>> {
@@ -78,16 +160,39 @@ async function loadContractYaml(path: string, rootDir: string): Promise<Record<s
   if (metadata.size > MAX_CONTRACT_BYTES) throw new Error('Deploy contract YAML exceeds the maximum size.');
   const actual = await realpath(absolute);
   assertInside(approvedRoot, actual);
+  return parseYamlText(await readFile(actual, 'utf8'));
+}
 
+async function parseYamlText(text: string): Promise<Record<string, unknown>> {
+  if (Buffer.byteLength(text) > MAX_CONTRACT_BYTES) throw new Error('Deploy contract YAML exceeds the maximum size.');
   let parsed: unknown;
   try {
-    parsed = YAML.parse(await readFile(actual, 'utf8'), { maxAliasCount: MAX_YAML_ALIASES });
+    parsed = YAML.parse(text, { maxAliasCount: MAX_YAML_ALIASES });
   } catch {
     throw new Error('Unable to parse deploy contract YAML.');
   }
   assertSafeYamlObject(parsed);
   if (!isRecord(parsed)) throw new Error('Deploy contract YAML must contain an object.');
   return parsed;
+}
+
+function parseExplicitOverlay(value: unknown): ExplicitContractOverlay {
+  const parsed = explicitOverlaySchema.safeParse(value);
+  if (!parsed.success) throw contractSchemaError(parsed.error);
+  return parsed.data;
+}
+
+function parseDeployContract(value: unknown): DeployContract {
+  const parsed = deployContractSchema.safeParse(value);
+  if (!parsed.success) throw contractSchemaError(parsed.error);
+  return parsed.data;
+}
+
+function contractSchemaError(error: z.ZodError): Error {
+  const issues = error.issues
+    .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.code === 'unrecognized_keys' ? 'unknown field' : issue.code}`)
+    .join('; ');
+  return new Error(`Invalid deploy contract schema: ${issues}`);
 }
 
 function validateContractPath(path: string): void {
@@ -128,70 +233,30 @@ function assertSafeYamlObject(value: unknown): void {
   visit(value, 0);
 }
 
-function validateExplicitContract(value: Record<string, unknown>): void {
-  if ('app' in value && !isRecord(value.app)) throw new Error('Deploy contract app must be an object.');
-  if ('deploy' in value && !isRecord(value.deploy)) throw new Error('Deploy contract deploy must be an object.');
-  if ('healthCheck' in value && !isRecord(value.healthCheck)) throw new Error('Deploy contract healthCheck must be an object.');
-  if ('entrypoints' in value && !isRecord(value.entrypoints)) throw new Error('Deploy contract entrypoints must be an object.');
-  if ('project' in value && !isRecord(value.project)) throw new Error('Deploy contract project must be an object.');
-  if ('observability' in value && !isRecord(value.observability)) throw new Error('Deploy contract observability must be an object.');
-  if ('dependencies' in value && !isRecord(value.dependencies)) throw new Error('Deploy contract dependencies must be an object.');
-  if ('seed' in value && !isRecord(value.seed)) throw new Error('Deploy contract seed must be an object.');
-  validateKnownScalars(value);
-}
-
-function validateKnownScalars(value: Record<string, unknown>): void {
-  const app = isRecord(value.app) ? value.app : undefined;
-  if (app?.name !== undefined && typeof app.name !== 'string') throw new Error('Deploy contract app.name must be a string.');
-  if (app?.repoRoot !== undefined && typeof app.repoRoot !== 'string') throw new Error('Deploy contract app.repoRoot must be a string.');
-  const health = isRecord(value.healthCheck) ? value.healthCheck : undefined;
-  if (health?.url !== undefined && typeof health.url !== 'string') throw new Error('Deploy contract healthCheck.url must be a string.');
-  if (health?.timeoutSeconds !== undefined && (!Number.isSafeInteger(health.timeoutSeconds) || Number(health.timeoutSeconds) <= 0)) {
-    throw new Error('Deploy contract healthCheck.timeoutSeconds must be a positive integer.');
-  }
-  const entrypoints = isRecord(value.entrypoints) ? value.entrypoints : undefined;
-  for (const name of ['web', 'api'] as const) {
-    const endpoint = entrypoints?.[name];
-    if (endpoint !== undefined && !isRecord(endpoint)) throw new Error(`Deploy contract entrypoints.${name} must be an object.`);
-    if (isRecord(endpoint) && endpoint.baseUrl !== undefined && typeof endpoint.baseUrl !== 'string') {
-      throw new Error(`Deploy contract entrypoints.${name}.baseUrl must be a string.`);
-    }
-  }
-}
-
-function overlayContract(detected: DeployContract, explicit: Record<string, unknown>): DeployContract {
-  const app = mergeRecord(detected.app, explicit.app);
-  const deploy = mergeRecord(detected.deploy, explicit.deploy);
-  const entrypoints = mergeNestedRecord(detected.entrypoints, explicit.entrypoints);
-  const healthCheck = explicit.healthCheck === undefined
-    ? detected.healthCheck
-    : mergeRecord(detected.healthCheck ?? {}, explicit.healthCheck);
-  const project = mergeNestedRecord(detected.project ?? {}, explicit.project);
-  const result: DeployContract = {
+function overlayContract(detected: DeployContract, explicit: ExplicitContractOverlay): DeployContract {
+  const projectDetection = explicit.project?.detection;
+  const result = parseDeployContract({
     ...detected,
     ...explicit,
-    app: app as unknown as DeployContract['app'],
-    deploy: deploy as unknown as DeployContract['deploy'],
-    entrypoints: entrypoints as unknown as DeployContract['entrypoints'],
-    project: project as unknown as DeployContract['project'],
-    ...(healthCheck && Object.keys(healthCheck).length > 0 ? { healthCheck: healthCheck as unknown as NonNullable<DeployContract['healthCheck']> } : {}),
-  } as DeployContract;
-  result.app.repoRoot = detected.app.repoRoot;
-  result.verificationGaps = detected.verificationGaps?.filter((gap) => !isResolvedGap(gap.code, result));
-  return result;
-}
-
-function mergeRecord(base: Record<string, unknown>, overlay: unknown): Record<string, unknown> {
-  return overlay === undefined ? structuredClone(base) : { ...structuredClone(base), ...(overlay as Record<string, unknown>) };
-}
-
-function mergeNestedRecord(base: Record<string, unknown>, overlay: unknown): Record<string, unknown> {
-  const result = mergeRecord(base, overlay);
-  if (!isRecord(overlay)) return result;
-  for (const [key, value] of Object.entries(overlay)) {
-    if (isRecord(value) && isRecord(base[key])) result[key] = mergeNestedRecord(base[key] as Record<string, unknown>, value);
-  }
-  return result;
+    app: { ...detected.app, ...explicit.app, repoRoot: detected.app.repoRoot },
+    deploy: { ...detected.deploy, ...explicit.deploy },
+    entrypoints: {
+      ...detected.entrypoints,
+      ...(explicit.entrypoints?.web ? { web: { ...detected.entrypoints.web, ...explicit.entrypoints.web } } : {}),
+      ...(explicit.entrypoints?.api ? { api: { ...detected.entrypoints.api, ...explicit.entrypoints.api } } : {}),
+    },
+    project: {
+      ...detected.project,
+      detection: {
+        ...detected.project?.detection,
+        ...projectDetection,
+      },
+    },
+  });
+  return {
+    ...result,
+    verificationGaps: result.verificationGaps?.filter((gap) => !isResolvedGap(gap.code, result)),
+  };
 }
 
 function isResolvedGap(code: string, contract: DeployContract): boolean {
