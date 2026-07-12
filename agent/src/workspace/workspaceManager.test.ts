@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -81,7 +81,7 @@ test('prepares real base and head worktrees from one clone', async () => {
       await mkdir(prepared);
       return prepared;
     },
-    trustedTestPolicy: { allowLocalCloneUrls: true },
+    trustedTestPolicy: { allowLocalCloneUrls: true, allowMissingSourceUrl: true },
   });
   const context: CollectedContext = {
     ...remoteContext(),
@@ -123,8 +123,8 @@ test('prepares GitHub and GitLab fork heads from a separate validated remote', a
           await mkdir(prepared);
           return prepared;
         },
-        trustedTestPolicy: { allowLocalCloneUrls: true },
-      } as ConstructorParameters<typeof WorkspaceManager>[0] & { trustedTestPolicy: { allowLocalCloneUrls: boolean } };
+        trustedTestPolicy: { allowLocalCloneUrls: true, allowMissingSourceUrl: true },
+      } as ConstructorParameters<typeof WorkspaceManager>[0] & { trustedTestPolicy: { allowLocalCloneUrls: boolean; allowMissingSourceUrl: boolean } };
       const source = {
         type: provider,
         cloneUrl: fixture.targetBare,
@@ -224,6 +224,26 @@ test('generated writes create safe parents and reject existing or symlink target
     await handle.cleanup().catch(() => undefined);
     await rm(root, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('failed generated write removes its temporary file and can be retried', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-write-retry-'));
+  const handle = await new WorkspaceManager().prepare(localContext(root), 'write-retry');
+  try {
+    await assert.rejects(
+      handle.writeGenerated('retry.bin', { invalid: true } as unknown as Uint8Array),
+      /data|buffer|string|argument|type/i,
+    );
+    const entriesAfterFailure = await readdir(handle.generatedDir);
+    assert.equal(entriesAfterFailure.includes('retry.bin'), false);
+    assert.equal(entriesAfterFailure.some((entry) => entry.includes('.tmp-')), false);
+
+    await handle.writeGenerated('retry.bin', 'retry-ok');
+    assert.equal(await readFile(join(handle.generatedDir, 'retry.bin'), 'utf8'), 'retry-ok');
+  } finally {
+    await handle.cleanup();
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -443,10 +463,14 @@ test('cleanup surfaces removal failures and stays idempotent', async () => {
 
 test('local cleanup has a finite deadline when directory removal hangs', async () => {
   const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-cleanup-timeout-'));
-  const manager = new WorkspaceManager({
+  const managerOptions = {
     commandTimeoutMs: 30,
-    removeDir: async () => new Promise<void>(() => undefined),
-  });
+    removeDir: async (path: string, signal: AbortSignal) => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (!signal.aborted) await rm(path, { recursive: true, force: true });
+    },
+  } as WorkspaceManagerOptions;
+  const manager = new WorkspaceManager(managerOptions);
   const handle = await manager.prepare(localContext(root), 'cleanup-timeout');
   const outcome = await Promise.race([
     handle.cleanup().then(() => 'resolved', (error: unknown) => error),
@@ -455,6 +479,33 @@ test('local cleanup has a finite deadline when directory removal hangs', async (
 
   assert(outcome instanceof Error);
   assert.match(outcome.message, /cleanup.*timed out|deadline/i);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  await access(handle.generatedDir);
+  await rm(root, { recursive: true, force: true });
+});
+
+test('remote cleanup total deadline prevents later root removal', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-total-cleanup-'));
+  let rootRemovalCalls = 0;
+  const manager = new WorkspaceManager(trustedMetadata({
+    commandTimeoutMs: 40,
+    makeTempDir: async () => root,
+    removeDir: async () => {
+      rootRemovalCalls += 1;
+    },
+    run: async (spec) => {
+      if (spec.args[0] === 'worktree' && spec.args[1] === 'add') await mkdir(worktreePath(spec), { recursive: true });
+      if (spec.args[0] === 'worktree' && spec.args[1] === 'remove') await new Promise((resolve) => setTimeout(resolve, 30));
+      return { exitCode: 0, stdout: spec.args[0] === 'rev-parse' ? `${spec.cwd.endsWith('/base') ? 'base' : 'head'}-sha\n` : '', stderr: '', durationMs: 1 };
+    },
+  }));
+  const handle = await manager.prepare(remoteContext(), 'total-cleanup');
+  const outcome = await handle.cleanup().then(() => 'resolved', (error: unknown) => error);
+
+  assert(outcome instanceof Error);
+  assert.match(outcome.message, /cleanup.*timed out|deadline/i);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(rootRemovalCalls, 0);
   await rm(root, { recursive: true, force: true });
 });
 
@@ -463,7 +514,7 @@ test('every workspace git command receives the configured finite timeout and opt
   const calls: CommandSpec[] = [];
   const options = {
     commandTimeoutMs: 777,
-    trustedTestPolicy: { allowSyntheticMetadata: true },
+    trustedTestPolicy: { allowSyntheticMetadata: true, allowMissingSourceUrl: true },
     makeTempDir: async () => root,
     run: async (spec: CommandSpec) => {
       calls.push(spec);
@@ -475,7 +526,10 @@ test('every workspace git command receives the configured finite timeout and opt
   await handle.cleanup();
 
   assert(calls.length > 0);
-  assert(calls.every((call) => call.timeoutMs === 777));
+  const cleanupCalls = calls.filter((call) => call.args[0] === 'worktree' && call.args[1] === 'remove');
+  const preparationCalls = calls.filter((call) => !cleanupCalls.includes(call));
+  assert(preparationCalls.every((call) => call.timeoutMs === 777));
+  assert(cleanupCalls.every((call) => Number.isSafeInteger(call.timeoutMs) && (call.timeoutMs as number) > 0 && (call.timeoutMs as number) <= 777));
   for (const call of calls) {
     if (call.args[0] === 'clone' || call.args[0] === 'fetch') assert(call.args.includes('--'));
     if (call.args[0] === 'worktree') assert(call.args.includes('--'));
@@ -496,6 +550,13 @@ test('rejects dangerous remote metadata before running git', async () => {
     { name: 'userinfo URL', source: validRemoteSource({ cloneUrl: 'https://token@example.test/org/repo.git' }), pattern: /userinfo|credentials/i },
     { name: 'helper URL', source: validRemoteSource({ cloneUrl: 'ext::sh -c exploit' }), pattern: /clone url|protocol/i },
     { name: 'host mismatch', source: validRemoteSource({ url: 'https://github.example.test/org/repo/pull/42', cloneUrl: 'https://evil.example.test/org/repo.git' }), pattern: /host/i },
+    { name: 'missing source URL', source: validRemoteSource({ url: undefined }), pattern: /source url/i },
+    { name: 'search URL', source: validRemoteSource({ cloneUrl: 'https://example.test/org/repo.git?token=secret' }), pattern: /search|query/i },
+    { name: 'hash URL', source: validRemoteSource({ cloneUrl: 'https://example.test/org/repo.git#fragment' }), pattern: /hash|fragment/i },
+    { name: 'SSH username', source: validRemoteSource({ cloneUrl: 'ssh://deploy@example.test/org/repo.git' }), pattern: /username/i },
+    { name: 'SSH password', source: validRemoteSource({ cloneUrl: 'ssh://git:secret@example.test/org/repo.git' }), pattern: /password|credentials/i },
+    { name: 'HTTPS port', source: validRemoteSource({ url: 'https://example.test:8443/org/repo/pull/42', cloneUrl: 'https://example.test/org/repo.git' }), pattern: /port|authority/i },
+    { name: 'SSH port', source: validRemoteSource({ cloneUrl: 'ssh://git@example.test:2222/org/repo.git' }), pattern: /port|authority/i },
   ];
 
   for (const invalid of cases) {
@@ -510,6 +571,26 @@ test('rejects dangerous remote metadata before running git', async () => {
     });
     await assert.rejects(manager.prepare({ ...remoteContext(), source: invalid.source }, 'invalid'), invalid.pattern);
     assert.equal(commandCount, 0, `${invalid.name} reached git`);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('accepts normalized credential-free HTTPS and git-only SSH clone authorities', async () => {
+  for (const source of [
+    validRemoteSource({ url: 'https://example.test:443/org/repo/pull/42', cloneUrl: 'https://example.test/org/repo.git' }),
+    validRemoteSource({ cloneUrl: 'ssh://git@example.test/org/repo.git' }),
+  ]) {
+    const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-valid-url-'));
+    let commandCount = 0;
+    const manager = new WorkspaceManager({
+      makeTempDir: async () => root,
+      run: async () => {
+        commandCount += 1;
+        return { exitCode: 1, stdout: '', stderr: '', durationMs: 1 };
+      },
+    });
+    await assert.rejects(manager.prepare({ ...remoteContext(), source }, 'valid-url'), /git clone.*exit code 1/i);
+    assert.equal(commandCount, 1);
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -617,7 +698,10 @@ function localContext(repoRoot: string): CollectedContext {
 }
 
 function trustedMetadata(options: WorkspaceManagerOptions): WorkspaceManagerOptions {
-  return { ...options, trustedTestPolicy: { ...options.trustedTestPolicy, allowSyntheticMetadata: true } };
+  return {
+    ...options,
+    trustedTestPolicy: { ...options.trustedTestPolicy, allowSyntheticMetadata: true, allowMissingSourceUrl: true },
+  };
 }
 
 function worktreePath(spec: CommandSpec): string {
@@ -629,6 +713,7 @@ function worktreePath(spec: CommandSpec): string {
 function validRemoteSource(overrides: Partial<NonNullable<CollectedContext['source']>> = {}): NonNullable<CollectedContext['source']> {
   return {
     ...remoteContext().source as NonNullable<CollectedContext['source']>,
+    url: 'https://example.test/org/repo/pull/42',
     baseSha: 'a'.repeat(40),
     headSha: 'b'.repeat(40),
     ...overrides,
@@ -638,6 +723,7 @@ function validRemoteSource(overrides: Partial<NonNullable<CollectedContext['sour
 function validGitLabSource(overrides: Partial<NonNullable<CollectedContext['source']>> = {}): NonNullable<CollectedContext['source']> {
   return {
     ...gitLabContext().source as NonNullable<CollectedContext['source']>,
+    url: 'https://gitlab.example.test/org/repo/-/merge_requests/505',
     baseSha: 'a'.repeat(40),
     headSha: 'b'.repeat(40),
     ...overrides,

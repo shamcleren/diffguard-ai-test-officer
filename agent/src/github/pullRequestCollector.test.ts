@@ -137,6 +137,19 @@ test('collectGitHubPullRequest falls back to gh pr diff when diff download fails
   assert.deepEqual(result.validationCommands, []);
 });
 
+test('collectGitHubPullRequest rejects non-decimal and unsafe pull number segments', async () => {
+  for (const number of ['7junk', '9007199254740992']) {
+    await assert.rejects(
+      collectGitHubPullRequest(`https://github.com/org/repo/pull/${number}`, {
+        fetchImpl: async (url) => String(url).endsWith('.diff')
+          ? textResponse('diff --git a/a.ts b/a.ts\n')
+          : jsonResponse({ number: 7, title: 'invalid URL accepted', body: '' }),
+      }),
+      /invalid pull request number/i,
+    );
+  }
+});
+
 function jsonResponse(value: unknown): Response {
   return new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
 }

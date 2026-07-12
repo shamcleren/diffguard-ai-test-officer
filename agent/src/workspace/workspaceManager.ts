@@ -1,7 +1,7 @@
 import { constants, existsSync, realpathSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, open, readFile, realpath, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, win32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
 import type { CollectedContext } from '../collectors/contextCollector.js';
 import { createCommandRunner, type CommandResult, type CommandRunner } from './commandRunner.js';
 
@@ -19,6 +19,12 @@ export interface WorkspaceHandle {
   source: NonNullable<CollectedContext['source']>;
   /** Read-only path locator. Use writeGenerated for security-sensitive writes. */
   resolveGenerated(relativePath: string, revision?: WorkspaceRevision): string;
+  /**
+   * Creates a new file through an exclusive same-directory temporary file and
+   * atomic publish. Node does not expose openat-style directory handles, so a
+   * privileged concurrent parent-directory symlink swap remains a residual
+   * platform TOCTOU risk between validation and open.
+   */
   writeGenerated(relativePath: string, data: string | Uint8Array, revision?: WorkspaceRevision): Promise<string>;
   cleanup(): Promise<void>;
 }
@@ -26,12 +32,14 @@ export interface WorkspaceHandle {
 export interface WorkspaceManagerOptions {
   run?: CommandRunner;
   makeTempDir?: () => Promise<string>;
-  removeDir?: (path: string) => Promise<void>;
+  /** Test seam: implementations must stop mutation and settle promptly after signal.abort. */
+  removeDir?: (path: string, signal: AbortSignal) => Promise<void>;
   cwd?: string;
   commandTimeoutMs?: number;
   trustedTestPolicy?: {
     allowLocalCloneUrls?: boolean;
     allowSyntheticMetadata?: boolean;
+    allowMissingSourceUrl?: boolean;
   };
 }
 
@@ -41,6 +49,16 @@ interface GeneratedOwnership {
   realDir: string;
   markerPath: string;
   identity: string;
+}
+
+interface RemoteCleanupRequest {
+  run: CommandRunner;
+  repoDir: string;
+  rootDir: string;
+  worktrees: { baseDir?: string; headDir?: string };
+  generated: GeneratedOwnership[];
+  signal: AbortSignal;
+  deadline: number;
 }
 
 const OWNER_MARKER = '.diffguard-owner';
@@ -58,13 +76,13 @@ export class WorkspacePreparationError extends Error {
 export class WorkspaceManager {
   private readonly cwd: string;
   private readonly makeTempDir: () => Promise<string>;
-  private readonly removeDir: (path: string) => Promise<void>;
+  private readonly removeDir?: WorkspaceManagerOptions['removeDir'];
   private readonly commandTimeoutMs: number;
 
   constructor(private readonly options: WorkspaceManagerOptions = {}) {
     this.cwd = resolve(options.cwd ?? process.cwd());
     this.makeTempDir = options.makeTempDir ?? (() => mkdtemp(join(tmpdir(), 'diffguard-pr-')));
-    this.removeDir = options.removeDir ?? ((path) => rm(path, { recursive: true, force: true }));
+    this.removeDir = options.removeDir;
     this.commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
     if (!Number.isSafeInteger(this.commandTimeoutMs) || this.commandTimeoutMs <= 0) {
       throw new Error('Workspace commandTimeoutMs must be a positive safe integer.');
@@ -101,7 +119,10 @@ export class WorkspaceManager {
         return writeOwnedGenerated(generated, relativePath, data);
       },
       cleanup: () => {
-        cleanupPromise ??= cleanupOwnedGenerated(generated, this.removeDir, this.commandTimeoutMs);
+        cleanupPromise ??= runCleanupWithDeadline(
+          (signal, deadline) => cleanupOwnedGenerated(generated, this.removeDir, signal, deadline),
+          this.commandTimeoutMs,
+        );
         return cleanupPromise;
       },
     };
@@ -124,10 +145,21 @@ export class WorkspaceManager {
     let headGenerated: GeneratedOwnership | undefined;
     let cleanupPromise: Promise<void> | undefined;
     const cleanupRemote = (): Promise<void> => {
-      cleanupPromise ??= this.cleanupRemote(run, repoDir, rootDir, {
-        baseDir: baseAdded ? baseDir : undefined,
-        headDir: headAdded ? headDir : undefined,
-      }, [headGenerated, baseGenerated].filter((value): value is GeneratedOwnership => Boolean(value)));
+      cleanupPromise ??= runCleanupWithDeadline(
+        (signal, deadline) => this.cleanupRemote({
+          run,
+          repoDir,
+          rootDir,
+          worktrees: {
+            baseDir: baseAdded ? baseDir : undefined,
+            headDir: headAdded ? headDir : undefined,
+          },
+          generated: [headGenerated, baseGenerated].filter((value): value is GeneratedOwnership => Boolean(value)),
+          signal,
+          deadline,
+        }),
+        this.commandTimeoutMs,
+      );
       return cleanupPromise;
     };
 
@@ -190,34 +222,39 @@ export class WorkspaceManager {
     }
   }
 
-  private async cleanupRemote(
-    run: CommandRunner,
-    repoDir: string,
-    rootDir: string,
-    worktrees: { baseDir?: string; headDir?: string },
-    generated: GeneratedOwnership[],
-  ): Promise<void> {
+  private async cleanupRemote(request: RemoteCleanupRequest): Promise<void> {
+    const { run, repoDir, rootDir, worktrees, generated, signal, deadline } = request;
     const failures: unknown[] = [];
     for (const ownership of generated) {
+      throwIfCleanupAborted(signal);
       try {
         await assertGeneratedOwnership(ownership);
       } catch {
         failures.push(new Error('Generated workspace ownership validation failed before cleanup.'));
       }
+      throwIfCleanupAborted(signal);
     }
     if (failures.length > 0) throw new AggregateError(failures, 'Workspace cleanup failed.');
     for (const worktree of [worktrees.headDir, worktrees.baseDir]) {
       if (!worktree) continue;
+      throwIfCleanupAborted(signal);
       try {
-        const commandResult = await run({ bin: 'git', args: ['worktree', 'remove', '--force', '--', worktree], cwd: repoDir });
+        const commandResult = await run({
+          bin: 'git',
+          args: ['worktree', 'remove', '--force', '--', worktree],
+          cwd: repoDir,
+          timeoutMs: remainingCleanupMs(deadline),
+        });
         if (commandResult.exitCode !== 0) failures.push(new Error(`git worktree remove failed with exit code ${commandResult.exitCode}.`));
       } catch {
         failures.push(new Error('git worktree remove could not be completed.'));
       }
+      throwIfCleanupAborted(signal);
     }
     try {
-      await withinDeadline(this.removeDir(rootDir), this.commandTimeoutMs, 'Workspace cleanup timed out.');
+      await removeDirectory(rootDir, this.removeDir, signal, deadline);
     } catch {
+      throwIfCleanupAborted(signal);
       failures.push(new Error('Temporary workspace directory removal could not be completed.'));
     }
     if (failures.length > 0) throw new AggregateError(failures, 'Workspace cleanup failed.');
@@ -329,9 +366,12 @@ function validateRemoteSource(
   for (const [name, ref] of [['base', source.baseRef], ['head', source.headRef]] as const) {
     if (ref && !isConservativeGitRef(ref)) throw new WorkspacePreparationError('clone', `${name} ref is not a safe advertised Git ref.`);
   }
-  const expectedHost = source.url ? validatedSourceHost(source.url) : undefined;
-  validateCloneUrl(source.cloneUrl, expectedHost, trustedTestPolicy?.allowLocalCloneUrls);
-  if (source.headCloneUrl) validateCloneUrl(source.headCloneUrl, expectedHost, trustedTestPolicy?.allowLocalCloneUrls);
+  if (!source.url && !trustedTestPolicy?.allowMissingSourceUrl) {
+    throw new WorkspacePreparationError('clone', 'Remote source must provide a change source URL.');
+  }
+  const expectedAuthority = source.url ? validatedSourceAuthority(source.url) : undefined;
+  validateCloneUrl(source.cloneUrl, expectedAuthority, trustedTestPolicy?.allowLocalCloneUrls);
+  if (source.headCloneUrl) validateCloneUrl(source.headCloneUrl, expectedAuthority, trustedTestPolicy?.allowLocalCloneUrls);
 }
 
 function isConservativeGitRef(ref: string): boolean {
@@ -340,17 +380,29 @@ function isConservativeGitRef(ref: string): boolean {
   return ref.split('/').every((segment) => Boolean(segment) && segment !== '.' && segment !== '..' && !segment.endsWith('.lock'));
 }
 
-function validatedSourceHost(value: string): string {
+interface SourceAuthority {
+  hostname: string;
+  port: number;
+}
+
+function validatedSourceAuthority(value: string): SourceAuthority {
   try {
     const parsed = new URL(value);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !parsed.hostname) throw new Error();
-    return parsed.hostname.toLowerCase();
+    if (
+      parsed.protocol !== 'https:'
+      || parsed.username
+      || parsed.password
+      || parsed.search
+      || parsed.hash
+      || !parsed.hostname
+    ) throw new Error();
+    return { hostname: parsed.hostname.toLowerCase(), port: parsed.port ? Number(parsed.port) : 443 };
   } catch {
-    throw new WorkspacePreparationError('clone', 'Change source URL must be credential-free HTTPS.');
+    throw new WorkspacePreparationError('clone', 'Change source URL must be credential-free HTTPS without query or fragment.');
   }
 }
 
-function validateCloneUrl(value: string | undefined, expectedHost: string | undefined, allowLocal = false): void {
+function validateCloneUrl(value: string | undefined, expected: SourceAuthority | undefined, allowLocal = false): void {
   if (!value) throw new WorkspacePreparationError('clone', 'Remote source did not provide clone URL.');
   if (allowLocal && isAbsolute(value)) return;
   let parsed: URL;
@@ -362,12 +414,22 @@ function validateCloneUrl(value: string | undefined, expectedHost: string | unde
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'ssh:') {
     throw new WorkspacePreparationError('clone', 'Clone URL protocol must be HTTPS or SSH.');
   }
-  if (parsed.username || parsed.password) throw new WorkspacePreparationError('clone', 'Clone URL must not contain userinfo or credentials.');
-  if (!parsed.hostname || !parsed.pathname || /[\u0000-\u001f\u007f]/.test(value)) {
+  if (parsed.search || parsed.hash) throw new WorkspacePreparationError('clone', 'Clone URL must not contain query or fragment.');
+  if (!parsed.hostname || !parsed.pathname || parsed.pathname === '/' || /[\u0000-\u001f\u007f]/.test(value)) {
     throw new WorkspacePreparationError('clone', 'Clone URL is invalid.');
   }
-  if (expectedHost && parsed.hostname.toLowerCase() !== expectedHost) {
+  if (parsed.protocol === 'https:' && (parsed.username || parsed.password)) {
+    throw new WorkspacePreparationError('clone', 'HTTPS clone URL must not contain userinfo or credentials.');
+  }
+  if (parsed.protocol === 'ssh:' && (parsed.username !== 'git' || parsed.password || (parsed.port && parsed.port !== '22'))) {
+    throw new WorkspacePreparationError('clone', 'SSH clone URL must use the git username, no password, and port 22.');
+  }
+  if (expected && parsed.hostname.toLowerCase() !== expected.hostname) {
     throw new WorkspacePreparationError('clone', 'Clone URL host must match the change source host.');
+  }
+  const clonePort = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 22);
+  if (expected && parsed.protocol === 'https:' && clonePort !== expected.port) {
+    throw new WorkspacePreparationError('clone', 'HTTPS clone URL port must match the change source port.');
   }
 }
 
@@ -414,11 +476,23 @@ async function writeOwnedGenerated(
   const target = resolveInsideGenerated(ownership.dir, relativePath);
   await ensureSafeGeneratedParents(ownership, relativePath);
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
-  const file = await open(target, flags, 0o600);
+  const temporary = join(dirname(target), `.${basename(target)}.tmp-${crypto.randomUUID()}`);
+  let file: Awaited<ReturnType<typeof open>> | undefined;
   try {
+    file = await open(temporary, flags, 0o600);
     await file.writeFile(data);
-  } finally {
+    await file.sync();
     await file.close();
+    file = undefined;
+    await link(temporary, target);
+  } finally {
+    try {
+      if (file) await file.close();
+    } finally {
+      await unlink(temporary).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    }
   }
   return target;
 }
@@ -442,25 +516,84 @@ async function ensureSafeGeneratedParents(ownership: GeneratedOwnership, relativ
 
 async function cleanupOwnedGenerated(
   ownership: GeneratedOwnership,
-  removeDir: (path: string) => Promise<void>,
-  timeoutMs: number,
+  removeDir: WorkspaceManagerOptions['removeDir'],
+  signal: AbortSignal,
+  deadline: number,
 ): Promise<void> {
+  throwIfCleanupAborted(signal);
   await assertGeneratedOwnership(ownership);
-  await withinDeadline(removeDir(ownership.dir), timeoutMs, 'Generated workspace cleanup timed out.');
+  throwIfCleanupAborted(signal);
+  await removeDirectory(ownership.dir, removeDir, signal, deadline);
 }
 
-async function withinDeadline<T>(operation: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+async function runCleanupWithDeadline(
+  operation: (signal: AbortSignal, deadline: number) => Promise<void>,
+  timeoutMs: number,
+): Promise<void> {
+  const controller = new AbortController();
+  const deadline = Date.now() + timeoutMs;
+  const cleanupOperation = operation(controller.signal, deadline);
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      operation,
+      cleanupOperation,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(cleanupTimeoutError());
+        }, timeoutMs);
       }),
     ]);
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+    // Do not return while an aborted remover or its owned subprocess can still mutate.
+    await cleanupOperation.catch(() => undefined);
+    throw cleanupTimeoutError();
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+async function removeDirectory(
+  path: string,
+  injected: WorkspaceManagerOptions['removeDir'],
+  signal: AbortSignal,
+  deadline: number,
+): Promise<void> {
+  throwIfCleanupAborted(signal);
+  if (injected) {
+    await injected(path, signal);
+    throwIfCleanupAborted(signal);
+    return;
+  }
+
+  const run = createCommandRunner({ approvedRoots: [dirname(path)] });
+  const result = await run({
+    bin: process.execPath,
+    args: [
+      '-e',
+      "require('node:fs/promises').rm(process.argv[1],{recursive:true,force:true}).catch(()=>{process.exitCode=1})",
+      path,
+    ],
+    cwd: dirname(path),
+    timeoutMs: remainingCleanupMs(deadline),
+  });
+  if (result.exitCode !== 0 || result.timedOut) throw new Error('Temporary workspace directory removal could not be completed.');
+  throwIfCleanupAborted(signal);
+}
+
+function remainingCleanupMs(deadline: number): number {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw cleanupTimeoutError();
+  return Math.max(1, Math.ceil(remaining));
+}
+
+function throwIfCleanupAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw cleanupTimeoutError();
+}
+
+function cleanupTimeoutError(): Error {
+  return new Error('Workspace cleanup timed out.');
 }
 
 async function assertGeneratedOwnership(ownership: GeneratedOwnership): Promise<void> {

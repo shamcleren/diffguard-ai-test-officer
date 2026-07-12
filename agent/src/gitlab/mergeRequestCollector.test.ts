@@ -105,6 +105,67 @@ test('collectGitLabMergeRequest falls back to Gongfeng GitLab v3 API when v4 is 
   assert.match(result.diffText, /diff --git a\/a\.py b\/a\.py/);
 });
 
+test('optional GitLab source-project lookup failures do not invalidate merge request collection', async () => {
+  for (const failure of ['403', '404', 'throw'] as const) {
+    const secret = `source-project-secret-${failure}`;
+    const result = await collectGitLabMergeRequest('https://git.example.test/org/repo/-/merge_requests/9', {
+      apiBaseUrl: 'https://git.example.test/api/v4',
+      token: secret,
+      fetchImpl: async (url) => {
+        const value = String(url);
+        if (value.endsWith('/merge_requests/9')) {
+          return jsonResponse({
+            iid: 9,
+            title: 'fork change',
+            source_project_id: 202,
+            target_project_id: 101,
+            source_branch: 'feature',
+            target_branch: 'main',
+            diff_refs: { base_sha: 'a'.repeat(40), head_sha: 'b'.repeat(40) },
+          });
+        }
+        if (value.endsWith('/merge_requests/9/changes')) {
+          return jsonResponse({ changes: [{ old_path: 'a.ts', new_path: 'a.ts', diff: '@@ -1 +1 @@\n-old\n+new\n' }] });
+        }
+        if (failure === 'throw') throw new Error(`network ${secret}`);
+        return new Response(`denied ${secret}`, { status: Number(failure) });
+      },
+    });
+
+    assert.equal(result.headCloneUrl, undefined);
+    assert.match(result.diffText, /diff --git a\/a\.ts b\/a\.ts/);
+    assert.doesNotMatch(JSON.stringify(result), new RegExp(secret));
+  }
+});
+
+test('same-project GitLab merge request reuses the target clone URL without optional lookup', async () => {
+  const requested: string[] = [];
+  const result = await collectGitLabMergeRequest('https://git.example.test/org/repo/-/merge_requests/10', {
+    apiBaseUrl: 'https://git.example.test/api/v4',
+    fetchImpl: async (url) => {
+      const value = String(url);
+      requested.push(value);
+      if (value.endsWith('/merge_requests/10')) {
+        return jsonResponse({
+          iid: 10,
+          source_project_id: 101,
+          target_project_id: 101,
+          source_branch: 'feature',
+          target_branch: 'main',
+          diff_refs: { base_sha: 'a'.repeat(40), head_sha: 'b'.repeat(40) },
+        });
+      }
+      if (value.endsWith('/merge_requests/10/changes')) {
+        return jsonResponse({ changes: [{ old_path: 'a.ts', new_path: 'a.ts', diff: '@@ -1 +1 @@\n-old\n+new\n' }] });
+      }
+      throw new Error('source project endpoint must not be queried');
+    },
+  });
+
+  assert.equal(result.headCloneUrl, result.cloneUrl);
+  assert.equal(requested.some((url) => url.endsWith('/projects/101')), false);
+});
+
 test('collectGitLabMergeRequest resolves Gongfeng iid through project search and builds diff from git', async () => {
   const requested: string[] = [];
   const commands: Array<{ command: string; cwd: string }> = [];
@@ -178,6 +239,20 @@ test('collectGitLabMergeRequest resolves Gongfeng iid through project search and
     { command: "git fetch --depth 1 origin 'dev/story'", cwd: '/tmp/diffguard-mr-test/repo' },
     { command: "git diff --no-ext-diff --find-renames 'base-sha' 'head-sha'", cwd: '/tmp/diffguard-mr-test/repo' },
   ]);
+});
+
+test('collectGitLabMergeRequest rejects non-decimal and unsafe merge request number segments', async () => {
+  for (const iid of ['9junk', '9007199254740992']) {
+    await assert.rejects(
+      collectGitLabMergeRequest(`https://git.example.test/org/repo/-/merge_requests/${iid}`, {
+        apiBaseUrl: 'https://git.example.test/api/v4',
+        fetchImpl: async (url) => String(url).endsWith('/changes')
+          ? jsonResponse({ changes: [] })
+          : jsonResponse({ iid: 9, source_branch: 'feature', target_branch: 'main' }),
+      }),
+      /invalid GitLab merge request URL/i,
+    );
+  }
 });
 
 function jsonResponse(value: unknown): Response {

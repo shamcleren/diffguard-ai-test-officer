@@ -141,8 +141,9 @@ function parseGitHubPullRequestUrl(url: string): { owner: string; repo: string; 
 
   if (!maybeNumber) return { owner, repo };
 
-  const number = Number.parseInt(maybeNumber, 10);
-  if (!Number.isFinite(number) || number <= 0) throw new Error(`Invalid pull request number in URL: ${url}`);
+  if (!/^[1-9][0-9]*$/.test(maybeNumber)) throw new Error(`Invalid pull request number in URL: ${url}`);
+  const number = Number(maybeNumber);
+  if (!Number.isSafeInteger(number)) throw new Error(`Invalid pull request number in URL: ${url}`);
   return { owner, repo, number };
 }
 

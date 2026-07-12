@@ -128,6 +128,11 @@ export async function collectGitLabMergeRequest(
     ?? details.target_commit;
   const headSha = details.diff_refs?.head_sha ?? details.sha ?? details.source_commit;
   const resolvedCloneUrl = cloneUrl ?? `${parsed.origin}/${parsed.projectPath}.git`;
+  const resolvedHeadCloneUrl = details.source_project_id
+    && details.target_project_id
+    && details.source_project_id === details.target_project_id
+    ? resolvedCloneUrl
+    : headCloneUrl;
   const changes = changesResponse?.changes ?? [];
   const diffText = changes.length > 0
     ? buildUnifiedDiff(changes)
@@ -150,7 +155,7 @@ export async function collectGitLabMergeRequest(
     requirementText: description ? `# GitLab MR !${parsed.iid}: ${title}\n\n${description}` : `# GitLab MR !${parsed.iid}: ${title}`,
     diffText,
     cloneUrl: resolvedCloneUrl,
-    headCloneUrl,
+    headCloneUrl: resolvedHeadCloneUrl,
     baseRef,
     baseSha,
     headRef,
@@ -180,7 +185,9 @@ async function fetchMergeRequestWithFallback(input: {
         input.fetchImpl,
         input.token,
       );
-      const headCloneUrl = await fetchSourceProjectCloneUrl(apiBaseUrl, details, input.fetchImpl, input.token);
+      const headCloneUrl = details.source_project_id === details.target_project_id
+        ? undefined
+        : await fetchSourceProjectCloneUrl(apiBaseUrl, details, input.fetchImpl, input.token);
       return { details, changesResponse, headCloneUrl };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -235,12 +242,15 @@ async function fetchMergeRequestFromProjectList(input: {
     fetchImpl: input.fetchImpl,
     token: input.token,
   });
-  const headCloneUrl = await fetchSourceProjectCloneUrl(input.apiBaseUrl, details, input.fetchImpl, input.token);
+  const cloneUrl = project.https_url_to_repo ?? project.http_url_to_repo ?? project.ssh_url_to_repo;
+  const headCloneUrl = String(details.source_project_id) === String(project.id)
+    ? cloneUrl
+    : await fetchSourceProjectCloneUrl(input.apiBaseUrl, details, input.fetchImpl, input.token);
 
   return {
     details,
     changesResponse,
-    cloneUrl: project.https_url_to_repo ?? project.http_url_to_repo ?? project.ssh_url_to_repo,
+    cloneUrl,
     headCloneUrl,
   };
 }
@@ -252,12 +262,16 @@ async function fetchSourceProjectCloneUrl(
   token?: string,
 ): Promise<string | undefined> {
   if (!details.source_project_id) return undefined;
-  const project = await fetchJson<GitLabProjectSummary>(
-    `${apiBaseUrl}/projects/${encodeURIComponent(String(details.source_project_id))}`,
-    fetchImpl,
-    token,
-  );
-  return project.https_url_to_repo ?? project.ssh_url_to_repo;
+  try {
+    const project = await fetchJson<GitLabProjectSummary>(
+      `${apiBaseUrl}/projects/${encodeURIComponent(String(details.source_project_id))}`,
+      fetchImpl,
+      token,
+    );
+    return project.https_url_to_repo ?? project.ssh_url_to_repo;
+  } catch {
+    return undefined;
+  }
 }
 
 async function resolveProjectFromSearch(input: {
@@ -316,10 +330,11 @@ function parseGitLabMergeRequestUrl(url: string): { origin: string; host: string
 
   const projectPath = parsed.pathname.slice(1, markerIndex);
   const iidText = parsed.pathname.slice(markerIndex + marker.length).split('/')[0];
-  const iid = Number.parseInt(iidText ?? '', 10);
-  if (!projectPath || !Number.isFinite(iid) || iid <= 0) {
+  if (!projectPath || !iidText || !/^[1-9][0-9]*$/.test(iidText)) {
     throw new Error(`Invalid GitLab merge request URL: ${url}`);
   }
+  const iid = Number(iidText);
+  if (!Number.isSafeInteger(iid)) throw new Error(`Invalid GitLab merge request URL: ${url}`);
 
   return { origin: parsed.origin, host: parsed.host, projectPath, iid };
 }
