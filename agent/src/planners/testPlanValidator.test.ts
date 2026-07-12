@@ -102,6 +102,30 @@ test('TestPlan bounds JSON property keys before canonical serialization', () => 
   assert.throws(() => TEST_PLAN_SCHEMA.parse(planWithHttpBody(aggregateKeys)), /TestPlan size limit/i);
 });
 
+test('TestPlan rejects huge sparse, accessor, and cyclic arrays before canonical serialization', () => {
+  const huge: unknown[] = [];
+  Object.defineProperty(huge, 'length', { value: 100_000_000 });
+  const started = performance.now();
+  assert.throws(() => TEST_PLAN_SCHEMA.parse({ ...planWithItems([nativeItem()]), items: huge }), /array.*limit|sparse/i);
+  assert.ok(performance.now() - started < 1_000, 'huge sparse input must be rejected without a linear scan');
+
+  const accessor = [nativeItem()];
+  Object.defineProperty(accessor, '0', { enumerable: true, get: () => { throw new Error('must not invoke'); } });
+  assert.throws(() => TEST_PLAN_SCHEMA.parse({ ...planWithItems([nativeItem()]), items: accessor }), /accessor/i);
+  const cyclic: unknown[] = [];
+  cyclic.push(cyclic);
+  assert.throws(() => TEST_PLAN_SCHEMA.parse({ ...planWithItems([nativeItem()]), items: cyclic }), /alias|cycle/i);
+});
+
+test('TestPlan requires substantive mock assertions', () => {
+  assert.throws(() => TEST_PLAN_SCHEMA.parse(planWithItems([{
+    ...mockItem(), action: { ...mockItem().action, assertions: { body: [] } },
+  }])), /assertion|too_small|custom/i);
+  assert.throws(() => TEST_PLAN_SCHEMA.parse(planWithItems([{
+    ...mockItem(), action: { ...mockItem().action, assertions: { count: { min: 0 } } },
+  }])), /substantive|custom/i);
+});
+
 test('validator rejects duplicate IDs and duplicate generated artifact paths', async (t) => {
   const fixture = await makePolicyFixture(t, ['package.json']);
   assert.throws(
@@ -143,36 +167,75 @@ test('validator rejects shell execution, control operators, env values, and unap
 });
 
 test('validator gates fixed binaries on repository manifest/runtime signals', async (t) => {
-  const noSignals = await makePolicyFixture(t, []);
-  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'npm' })]), noSignals.policy), /binary is not allowed/i);
-  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'go' })]), noSignals.policy), /binary is not allowed/i);
+  const noSignals = await makePolicyFixture(t, [], []);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'npm' })]), noSignals.policy), /command.*not allowed/i);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'go' })]), noSignals.policy), /command.*not allowed/i);
 
   const node = await makePolicyFixture(t, ['package.json']);
   assert.equal(validateTestPlan(planWithItems([nativeItem({ bin: 'npm' })]), node.policy).items.length, 1);
-  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'pytest' })]), node.policy), /binary is not allowed/i);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'pytest' })]), node.policy), /command.*not allowed/i);
 
   const languages = await makePolicyFixture(t, ['go.mod', 'pyproject.toml', 'pom.xml', 'build.gradle']);
-  for (const bin of ['go', 'uv', 'pytest', 'mvn', 'gradle']) {
+  for (const bin of ['go', 'pytest', 'mvn', 'gradle']) {
     assert.equal(validateTestPlan(planWithItems([nativeItem({ bin })]), languages.policy).items.length, 1, bin);
   }
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'uv' })]), languages.policy), /command.*not allowed/i);
 });
 
 test('validator accepts scanner-detected binaries but never lets policy input expand them', async (t) => {
   const fixture = await makePolicyFixture(t, [], [{
     name: 'unit', bin: 'vitest', args: ['run'], cwd: '.', source: 'package.json#scripts.test',
   }]);
-  assert.equal(validateTestPlan(planWithItems([nativeItem({ bin: 'vitest' })]), fixture.policy).items.length, 1);
+  assert.equal(validateTestPlan(planWithItems([nativeItem({ bin: 'vitest', args: ['run'] })]), fixture.policy).items.length, 1);
   assert.throws(
     () => validateTestPlan(planWithItems([nativeItem({ bin: 'curl' })]), {
       ...fixture.policy,
       allowedBins: ['curl'],
     } as TestPlanPolicy & { allowedBins: string[] }),
-    /unknown|policy|binary is not allowed/i,
+    /unknown|policy|command.*not allowed/i,
+  );
+});
+
+test('validator enforces exact scanned commands and blocks arbitrary execution wrappers', async (t) => {
+  const marker = join(tmpdir(), `test-plan-node-e-${crypto.randomUUID()}`);
+  const fixture = await makePolicyFixture(t, ['package.json', 'pyproject.toml'], [
+    { name: 'unit', bin: 'vitest', args: ['run'], cwd: 'packages/web', source: 'package.json#scripts.test' },
+    { name: 'unit', bin: 'npm', args: ['test'], cwd: '.', source: 'package.json#scripts.test' },
+  ]);
+  await mkdir(join(fixture.headRoot, 'packages/web'), { recursive: true });
+  assert.equal(validateTestPlan(planWithItems([nativeItem({ bin: 'vitest', args: ['run'], cwd: 'packages/web' })]), fixture.policy).items.length, 1);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'vitest', args: ['run', '--changed'] })]), fixture.policy), /command.*policy|not allowed/i);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'node', args: ['-e', `require('fs').writeFileSync('${marker}','owned')`] })]), fixture.policy), /node.*flag|command.*policy|not allowed/i);
+  for (const command of [
+    { bin: 'npx', args: ['exec', 'attacker-package'] },
+    { bin: 'npm', args: ['exec', 'attacker-package'] },
+    { bin: 'uv', args: ['run', 'python', '-c', 'print(1)'] },
+    { bin: 'go', args: ['run', './cmd/tool'] },
+  ]) {
+    assert.throws(() => validateTestPlan(planWithItems([nativeItem(command)]), fixture.policy), /arbitrary execution|command.*policy|not allowed|interpreter/i);
+  }
+  await assert.rejects(import('node:fs/promises').then(({ access }) => access(marker)), /ENOENT/);
+});
+
+test('validator permits node only for a declared generated script', async (t) => {
+  const fixture = await makePolicyFixture(t, ['package.json']);
+  const plan = {
+    ...planWithItems([nativeItem({ bin: 'node', args: ['tests/generated-check.mjs'] })]),
+    generatedArtifacts: [{ relativePath: 'tests/generated-check.mjs', content: 'export {};', purpose: 'test' as const }],
+  };
+  assert.equal(validateTestPlan(plan, fixture.policy).items.length, 1);
+  assert.throws(
+    () => validateTestPlan(planWithItems([nativeItem({ bin: 'node', args: ['tests/not-generated.mjs'] })]), fixture.policy),
+    /generated.*script|command.*policy|not allowed/i,
   );
 });
 
 test('validator enforces cwd realpath jail for existing and missing paths', async (t) => {
   const fixture = await makePolicyFixture(t, ['package.json']);
+  fixture.scan.commands.push(
+    { name: 'unit', bin: 'npm', args: ['test'], cwd: 'packages/web', source: 'package.json#scripts.test' },
+    { name: 'unit', bin: 'npm', args: ['test'], cwd: 'packages/future', source: 'package.json#scripts.test' },
+  );
   await mkdir(join(fixture.headRoot, 'packages', 'web'), { recursive: true });
   assert.equal(validateTestPlan(planWithItems([nativeItem({ cwd: 'packages/web' })]), fixture.policy).items.length, 1);
   assert.equal(validateTestPlan(planWithItems([nativeItem({ cwd: 'packages/future' })]), fixture.policy).items.length, 1);
@@ -195,6 +258,59 @@ test('validator enforces browser mock policy and safe HTTP URLs', async (t) => {
       /HTTP\(S\)|credentials|URL/i,
     );
   }
+});
+
+test('validator restricts every network action to trusted origins and narrow same-origin paths', async (t) => {
+  const fixture = await makePolicyFixture(t, ['package.json']);
+  assert.throws(
+    () => validateTestPlan(planWithItems([httpItem()]), { ...fixture.policy, allowedOrigins: [] }),
+    /origin.*not allowed|network.*denied/i,
+  );
+  assert.throws(
+    () => validateTestPlan(planWithItems([{ ...httpItem(), action: { ...httpItem().action, url: 'https://evil.example/api' } }]), fixture.policy),
+    /origin.*not allowed/i,
+  );
+  const privatePolicy = { ...fixture.policy, allowPrivateNetworkOrigins: false };
+  for (const url of ['http://169.254.169.254/latest/meta-data', 'http://localhost/admin', 'http://10.0.0.1/admin']) {
+    assert.throws(
+      () => validateTestPlan(planWithItems([{ ...httpItem(), action: { ...httpItem().action, url } }]), {
+        ...privatePolicy, allowedOrigins: [new URL(url).origin],
+      }),
+      /private|link-local|metadata/i,
+    );
+  }
+
+  const absoluteGoto = browserItem();
+  absoluteGoto.action.steps[0] = { op: 'goto', path: 'https://evil.example/phish' };
+  assert.throws(() => validateTestPlan(planWithItems([absoluteGoto]), { ...fixture.policy, browserMocks: 'allow' }), /goto.*relative|same-origin/i);
+  const protocolRelativeGoto = browserItem();
+  protocolRelativeGoto.action.steps[0] = { op: 'goto', path: '//evil.example/phish' };
+  assert.throws(() => validateTestPlan(planWithItems([protocolRelativeGoto]), { ...fixture.policy, browserMocks: 'allow' }), /goto.*relative|same-origin/i);
+
+  const absoluteRequest = mockItem();
+  absoluteRequest.action.request.path = 'https://evil.example/search';
+  assert.throws(() => validateTestPlan(planWithItems([absoluteRequest]), fixture.policy), /request path.*relative/i);
+  for (const urlPattern of ['**/*', 'http://127.0.0.1:3000/**', 'https://evil.example/api/search']) {
+    const wide = browserItem();
+    wide.action.routeMocks[0] = { ...wide.action.routeMocks[0]!, urlPattern };
+    assert.throws(() => validateTestPlan(planWithItems([wide]), { ...fixture.policy, browserMocks: 'allow' }), /route mock.*origin|route mock.*specific|catch-all/i);
+  }
+});
+
+test('validator rejects evidence that the selected action cannot produce', async (t) => {
+  const fixture = await makePolicyFixture(t, ['package.json']);
+  const mismatches = [
+    { ...nativeItem(), evidence: ['http-response'] },
+    { ...httpItem(), evidence: ['process-exit'] },
+    { ...browserItem(), evidence: ['mock-journal'] },
+    { ...mockItem(), evidence: ['browser-request'] },
+  ];
+  for (const item of mismatches) {
+    assert.throws(() => validateTestPlan(planWithItems([item]), { ...fixture.policy, browserMocks: 'allow' }), /evidence.*action|incompatible/i);
+  }
+  assert.throws(() => validateTestPlan(planWithItems([{
+    ...browserItem(), risk: { level: 'high', reason: 'critical' }, evidence: ['process-exit'],
+  }]), { ...fixture.policy, browserMocks: 'allow' }), /evidence.*action|high-risk/i);
 });
 
 test('validator requires machine evidence for every high-risk item', async (t) => {
@@ -265,7 +381,7 @@ function browserItem() {
       baseUrl: 'http://127.0.0.1:3000',
       start: { bin: 'npm', args: ['run', 'dev'], cwd: '.', envKeys: ['CI'] },
       routeMocks: [{
-        urlPattern: '**/api/search', method: 'POST' as const, status: 200,
+        urlPattern: 'http://127.0.0.1:3000/api/search', method: 'POST' as const, status: 200,
         headers: { 'content-type': 'application/json' }, body: { data: [] },
       }],
       steps: [
@@ -312,7 +428,10 @@ function artifact(relativePath: string) {
 async function makePolicyFixture(
   t: test.TestContext,
   relevantFiles: string[],
-  commands: RepositoryScan['commands'] = [],
+  commands: RepositoryScan['commands'] = [
+    { name: 'unit', bin: 'npm', args: ['test'], cwd: '.', source: 'package.json#scripts.test' },
+    { name: 'dev', bin: 'npm', args: ['run', 'dev'], cwd: '.', source: 'package.json#scripts.dev' },
+  ],
 ) {
   const root = await mkdtemp(join(tmpdir(), 'test-plan-policy-'));
   const baseRoot = join(root, 'base');
@@ -334,6 +453,8 @@ async function makePolicyFixture(
     headRoot,
     browserMocks: 'deny',
     allowedEnvKeys: ['CI'],
+    allowedOrigins: ['https://api.example.test', 'http://127.0.0.1:3000', 'http://127.0.0.1:4010'],
+    allowPrivateNetworkOrigins: true,
   };
   return { root, baseRoot, headRoot, scan, policy };
 }

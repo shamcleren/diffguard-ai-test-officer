@@ -20,7 +20,7 @@ test('materializer writes only through WorkspaceHandle generated storage and ret
     { relativePath: 'fixtures/a.json', size: 11, purpose: 'fixture' },
     { relativePath: 'tests/z.spec.ts', size: 22, purpose: 'test' },
   ]);
-  assert.match(records[0]?.sha256 ?? '', /^[a-f0-9]{64}$/);
+  assert.equal(records[0]?.sha256, '4062edaf750fb8074e7e83e0c9028c94e32468a8b6f1614774328ef045150f93');
   assert.equal((await lstat(join(fixture.workspace.generatedDir, 'tests/z.spec.ts'))).mode & 0o777, 0o600);
   await assert.rejects(access(join(fixture.root, 'tests/z.spec.ts')), /ENOENT/);
 });
@@ -32,7 +32,8 @@ test('materializer prevalidates every artifact before any write', async () => {
     resolveGenerated(relativePath: string) { return join('/approved/generated', relativePath); },
     async preflightGenerated(relativePath: string) { return join('/approved/generated', relativePath); },
     async writeGenerated(relativePath: string) { writes.push(relativePath); return join('/approved/generated', relativePath); },
-  } as Pick<WorkspaceHandle, 'generatedDir' | 'preflightGenerated' | 'resolveGenerated' | 'writeGenerated'>;
+    async removeGenerated() {},
+  } as Pick<WorkspaceHandle, 'generatedDir' | 'preflightGenerated' | 'resolveGenerated' | 'writeGenerated' | 'removeGenerated'>;
 
   await assert.rejects(
     materializeArtifacts([artifact('valid.ts'), artifact('../escape.ts')], workspace),
@@ -90,7 +91,8 @@ test('materializer uses the base generated boundary for base revision writes', a
       writes.push({ path: relativePath, revision });
       return join(revision === 'base' ? '/approved/base-generated' : '/approved/head-generated', relativePath);
     },
-  } as Pick<WorkspaceHandle, 'generatedDir' | 'baseGeneratedDir' | 'preflightGenerated' | 'resolveGenerated' | 'writeGenerated'>;
+    async removeGenerated() {},
+  } as Pick<WorkspaceHandle, 'generatedDir' | 'baseGeneratedDir' | 'preflightGenerated' | 'resolveGenerated' | 'writeGenerated' | 'removeGenerated'>;
 
   await materializeArtifacts([artifact('tests/base.ts')], workspace, 'base');
   assert.deepEqual(writes, [{ path: 'tests/base.ts', revision: 'base' }]);
@@ -121,6 +123,55 @@ test('materializer path and symlink preflight failures happen before any artifac
   await assert.rejects(access(join(fixture.workspace.generatedDir, 'a-new.ts')), /ENOENT/);
 });
 
+test('materializer rejects NFC and case-folded path collisions before writing', async (t) => {
+  for (const paths of [
+    ['tests/A.spec.ts', 'tests/a.spec.ts'],
+    ['fixtures/caf\u00e9.json', 'fixtures/cafe\u0301.json'],
+  ]) {
+    const fixture = await localWorkspace(t);
+    await assert.rejects(materializeArtifacts(paths.map((path) => artifact(path)), fixture.workspace), /collision|duplicate/i);
+    for (const path of paths) await assert.rejects(access(join(fixture.workspace.generatedDir, path)), /ENOENT/);
+  }
+});
+
+test('materializer rolls back earlier writes when a later write fails', async () => {
+  const files = new Set<string>();
+  let writes = 0;
+  const workspace = rollbackWorkspace({
+    async write(relativePath) {
+      writes += 1;
+      if (writes === 2) throw new Error('secret-write-failure');
+      files.add(relativePath);
+    },
+    async remove(relativePath) { files.delete(relativePath); },
+  });
+
+  await assert.rejects(
+    materializeArtifacts([artifact('a.ts', 'first-secret'), artifact('b.ts', 'second-secret')], workspace),
+    (error: unknown) => error instanceof Error
+      && /materialize/i.test(error.message)
+      && !error.message.includes('secret'),
+  );
+  assert.deepEqual([...files], []);
+});
+
+test('materializer combines generic write and rollback failures without content leakage', async () => {
+  let writes = 0;
+  const workspace = rollbackWorkspace({
+    async write() {
+      writes += 1;
+      if (writes === 2) throw new Error('second-content-secret');
+    },
+    async remove() { throw new Error('rollback-content-secret'); },
+  });
+  await assert.rejects(
+    materializeArtifacts([artifact('a.ts', 'first-content-secret'), artifact('b.ts', 'second-content-secret')], workspace),
+    (error: unknown) => error instanceof AggregateError
+      && /rollback/i.test(error.message)
+      && !JSON.stringify(error, Object.getOwnPropertyNames(error)).includes('content-secret'),
+  );
+});
+
 function artifact(relativePath: string, content = 'export {};', purpose: GeneratedArtifact['purpose'] = 'test'): GeneratedArtifact {
   return { relativePath, content, purpose };
 }
@@ -141,5 +192,17 @@ function localContext(repoRoot: string): CollectedContext {
     changedPaths: [],
     rawInput: { diffPath: 'change.diff', repoRoot, contractPath: 'auto', mode: 'execute', browserMock: 'deny', outDir: 'reports' },
     source: { type: 'file', repoRoot },
+  };
+}
+
+function rollbackWorkspace(callbacks: {
+  write(relativePath: string): Promise<void>;
+  remove(relativePath: string): Promise<void>;
+}): Pick<WorkspaceHandle, 'generatedDir' | 'baseGeneratedDir' | 'preflightGenerated' | 'writeGenerated' | 'removeGenerated'> {
+  return {
+    generatedDir: '/approved/generated',
+    async preflightGenerated(relativePath) { return join('/approved/generated', relativePath); },
+    async writeGenerated(relativePath) { await callbacks.write(relativePath); return join('/approved/generated', relativePath); },
+    async removeGenerated(relativePath) { await callbacks.remove(relativePath); },
   };
 }

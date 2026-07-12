@@ -21,6 +21,8 @@ export interface WorkspaceHandle {
   resolveGenerated(relativePath: string, revision?: WorkspaceRevision): string;
   /** Read-only validation that the generated target is safe and absent. */
   preflightGenerated(relativePath: string, revision?: WorkspaceRevision): Promise<string>;
+  /** Removes only a regular file created by this handle; pre-existing files are untouched. */
+  removeGenerated(relativePath: string, revision?: WorkspaceRevision): Promise<void>;
   /**
    * Creates a new file through an exclusive same-directory temporary file and
    * atomic publish. Node does not expose openat-style directory handles, so a
@@ -51,6 +53,7 @@ interface GeneratedOwnership {
   realDir: string;
   markerPath: string;
   identity: string;
+  createdFiles: Map<string, { dev: bigint; ino: bigint }>;
 }
 
 interface RemoteCleanupRequest {
@@ -119,6 +122,10 @@ export class WorkspaceManager {
       preflightGenerated: (relativePath, revision = 'head') => {
         if (revision === 'base') return Promise.reject(new Error('Base generated workspace is unavailable for a local source.'));
         return preflightOwnedGenerated(generated, relativePath);
+      },
+      removeGenerated: (relativePath, revision = 'head') => {
+        if (revision === 'base') return Promise.reject(new Error('Base generated workspace is unavailable for a local source.'));
+        return removeOwnedGenerated(generated, relativePath);
       },
       writeGenerated: (relativePath, data, revision = 'head') => {
         if (revision === 'base') return Promise.reject(new Error('Base generated workspace is unavailable for a local source.'));
@@ -215,6 +222,13 @@ export class WorkspaceManager {
             return preflightOwnedGenerated(baseGenerated, relativePath);
           }
           return preflightOwnedGenerated(headGenerated as GeneratedOwnership, relativePath);
+        },
+        removeGenerated: (relativePath, revision = 'head') => {
+          if (revision === 'base') {
+            if (!baseGenerated) return Promise.reject(new Error('Base generated workspace is unavailable because the source has no base revision.'));
+            return removeOwnedGenerated(baseGenerated, relativePath);
+          }
+          return removeOwnedGenerated(headGenerated as GeneratedOwnership, relativePath);
         },
         writeGenerated: (relativePath, data, revision = 'head') => {
           if (revision === 'base') {
@@ -477,7 +491,7 @@ async function createGeneratedDirectory(checkoutDir: string, testRunId: string):
   } finally {
     await marker.close();
   }
-  return { checkoutDir, dir, realDir: await realpath(dir), markerPath, identity };
+  return { checkoutDir, dir, realDir: await realpath(dir), markerPath, identity, createdFiles: new Map() };
 }
 
 async function writeOwnedGenerated(
@@ -491,13 +505,17 @@ async function writeOwnedGenerated(
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
   const temporary = join(dirname(target), `.${basename(target)}.tmp-${crypto.randomUUID()}`);
   let file: Awaited<ReturnType<typeof open>> | undefined;
+  let fileIdentity: { dev: bigint; ino: bigint } | undefined;
   try {
     file = await open(temporary, flags, 0o600);
     await file.writeFile(data);
     await file.sync();
+    const status = await file.stat({ bigint: true });
+    fileIdentity = { dev: status.dev, ino: status.ino };
     await file.close();
     file = undefined;
     await link(temporary, target);
+    ownership.createdFiles.set(target, fileIdentity as { dev: bigint; ino: bigint });
   } finally {
     try {
       if (file) await file.close();
@@ -508,6 +526,28 @@ async function writeOwnedGenerated(
     }
   }
   return target;
+}
+
+async function removeOwnedGenerated(ownership: GeneratedOwnership, relativePath: string): Promise<void> {
+  await assertGeneratedOwnership(ownership);
+  const target = resolveInsideGenerated(ownership.dir, relativePath);
+  const expected = ownership.createdFiles.get(target);
+  if (!expected) return;
+  let status;
+  try {
+    status = await lstat(target, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      ownership.createdFiles.delete(target);
+      return;
+    }
+    throw new Error('Generated rollback target could not be inspected.');
+  }
+  if (!status.isFile() || status.isSymbolicLink() || status.dev !== expected.dev || status.ino !== expected.ino) {
+    throw new Error('Generated rollback target identity does not match the file created by this workspace.');
+  }
+  await unlink(target);
+  ownership.createdFiles.delete(target);
 }
 
 async function preflightOwnedGenerated(

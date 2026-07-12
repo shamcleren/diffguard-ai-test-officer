@@ -17,6 +17,7 @@ export const TEST_PLAN_LIMITS = Object.freeze({
   jsonKeyCharacters: 8_192,
   jsonKeyBytes: 16_384,
   mockRequestCount: 10_000,
+  untrustedArrayLength: 512,
 });
 
 const nonEmptyText = (maximum: number) => z.string().trim().min(1).max(maximum);
@@ -33,8 +34,13 @@ const machineEvidenceKind = z.enum([
   'browser-screenshot',
   'browser-trace',
   'mock-journal',
-  'generated-file',
-  'junit',
+  'native-exit',
+  'native-stdout',
+  'http-status',
+  'http-json',
+  'browser-dom',
+  'mock-count',
+  'mock-body',
 ]);
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
@@ -169,10 +175,14 @@ const mockActionSchema = z.object({
     }).strict().refine((value) => value.max === undefined || value.min <= value.max, {
       message: 'A mock request-count range minimum must not exceed its maximum.',
     }).optional(),
-    body: z.array(JSON_ASSERTION_SCHEMA).max(64).optional(),
-  }).strict().refine((value) => value.count !== undefined || value.body !== undefined, {
-    message: 'Mock assertions require count or body checks.',
-  }),
+    body: z.array(JSON_ASSERTION_SCHEMA).min(1).max(64).optional(),
+  }).strict()
+    .refine((value) => value.count !== undefined || value.body !== undefined, {
+      message: 'Mock assertions require count or body checks.',
+    })
+    .refine((value) => value.body !== undefined || value.count?.max !== undefined || (value.count?.min ?? 0) > 0, {
+      message: 'Mock assertions require a substantive count or body oracle.',
+    }),
 }).strict();
 
 export const TEST_ACTION_SCHEMA = z.discriminatedUnion('kind', [
@@ -288,6 +298,7 @@ function assertBoundedPlainData(root: unknown): void {
     const prototype = Object.getPrototypeOf(current.value);
     if (Array.isArray(current.value)) {
       if (prototype !== Array.prototype) throw new Error('TestPlan arrays must use the standard prototype.');
+      assertBoundedDenseArray(current.value);
     } else if (prototype !== Object.prototype && prototype !== null) {
       throw new Error('TestPlan objects must be plain objects without custom prototypes.');
     }
@@ -313,4 +324,31 @@ function assertBoundedPlainData(root: unknown): void {
       stack.push({ value: descriptor.value, depth: current.depth + 1 });
     }
   }
+}
+
+function assertBoundedDenseArray(value: unknown[]): void {
+  const lengthDescriptor = Object.getOwnPropertyDescriptor(value, 'length');
+  if (!lengthDescriptor || !('value' in lengthDescriptor) || !Number.isSafeInteger(lengthDescriptor.value)) {
+    throw new Error('TestPlan array length is invalid.');
+  }
+  const length = lengthDescriptor.value as number;
+  if (length > TEST_PLAN_LIMITS.untrustedArrayLength) throw new Error('TestPlan array length limit exceeded.');
+  const keys = Reflect.ownKeys(value);
+  let elements = 0;
+  for (const key of keys) {
+    if (key === 'length') continue;
+    if (typeof key !== 'string' || !/^(?:0|[1-9][0-9]*)$/.test(key)) {
+      throw new Error('TestPlan arrays cannot contain extra properties.');
+    }
+    const index = Number(key);
+    if (!Number.isSafeInteger(index) || index < 0 || index >= length) {
+      throw new Error('TestPlan array index is invalid.');
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor?.enumerable || !('value' in descriptor)) {
+      throw new Error('TestPlan array accessors are not supported.');
+    }
+    elements += 1;
+  }
+  if (elements !== length) throw new Error('TestPlan sparse arrays are not supported.');
 }

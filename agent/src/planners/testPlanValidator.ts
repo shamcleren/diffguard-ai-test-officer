@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { basename, isAbsolute, relative, resolve, sep, win32 } from 'node:path';
 import type { RepositoryScan } from '../scanners/repositoryScanner.js';
 import {
@@ -15,6 +16,8 @@ export interface TestPlanPolicy {
   headRoot: string;
   browserMocks: 'allow' | 'deny';
   allowedEnvKeys: readonly string[];
+  allowedOrigins: readonly string[];
+  allowPrivateNetworkOrigins?: boolean;
 }
 
 const SHELL_BINS = new Set([
@@ -22,24 +25,22 @@ const SHELL_BINS = new Set([
 ]);
 const CONTROL_OPERATOR = /[;&|<>`]/;
 const INVALID_COMMAND_TEXT = /[\u0000\r\n]/;
-const MANIFEST_BINS: ReadonlyArray<{ bin: string; manifests: readonly string[] }> = [
-  { bin: 'node', manifests: ['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'] },
-  { bin: 'npm', manifests: ['package.json', 'package-lock.json'] },
-  { bin: 'npx', manifests: ['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'] },
-  { bin: 'go', manifests: ['go.mod'] },
-  { bin: 'uv', manifests: ['pyproject.toml', 'requirements.txt', 'uv.lock'] },
-  { bin: 'pytest', manifests: ['pyproject.toml', 'requirements.txt', 'pytest.ini'] },
-  { bin: 'mvn', manifests: ['pom.xml'] },
-  { bin: 'gradle', manifests: ['build.gradle', 'build.gradle.kts', 'gradlew'] },
-];
+const NODE_MANIFESTS = ['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'];
+const DANGEROUS_NODE_FLAGS = ['-e', '--eval', '-p', '--print', '--require', '-r', '--import', '--loader', '--experimental-loader'];
+const ACTION_EVIDENCE: Readonly<Record<TestPlanItem['action']['kind'], ReadonlySet<string>>> = {
+  native: new Set(['process-exit', 'process-output', 'native-exit', 'native-stdout']),
+  http: new Set(['http-request', 'http-response', 'http-status', 'http-json']),
+  browser: new Set(['browser-request', 'browser-screenshot', 'browser-trace', 'browser-dom']),
+  mock: new Set(['mock-journal', 'mock-count', 'mock-body']),
+};
 
 export function validateTestPlan(input: unknown, policy: TestPlanPolicy): TestPlan {
   assertPolicyShape(policy);
   const parsed = parseSchema(input);
   assertUniqueIds(parsed.items);
   assertUniqueArtifactPaths(parsed.generatedArtifacts);
-  const allowedBins = deriveAllowedBins(policy.scan);
-  for (const item of parsed.items) validateItem(item, policy, allowedBins);
+  const allowedOrigins = normalizeAllowedOrigins(policy);
+  for (const item of parsed.items) validateItem(item, parsed.generatedArtifacts, policy, allowedOrigins);
   for (const artifact of parsed.generatedArtifacts) validateGeneratedPath(artifact.relativePath);
   return parsed;
 }
@@ -65,11 +66,14 @@ function parseSchema(input: unknown): TestPlan {
 function assertPolicyShape(policy: TestPlanPolicy): void {
   if (!policy || typeof policy !== 'object') throw new Error('Invalid TestPlan policy.');
   const keys = Object.keys(policy as unknown as Record<string, unknown>);
-  if (keys.some((key) => !['scan', 'baseRoot', 'headRoot', 'browserMocks', 'allowedEnvKeys'].includes(key))) {
+  if (keys.some((key) => ![
+    'scan', 'baseRoot', 'headRoot', 'browserMocks', 'allowedEnvKeys', 'allowedOrigins', 'allowPrivateNetworkOrigins',
+  ].includes(key))) {
     throw new Error('Invalid TestPlan policy: unknown policy field.');
   }
   if (policy.browserMocks !== 'allow' && policy.browserMocks !== 'deny') throw new Error('Invalid TestPlan policy.');
   if (!Array.isArray(policy.allowedEnvKeys)) throw new Error('Invalid TestPlan policy.');
+  if (!Array.isArray(policy.allowedOrigins)) throw new Error('Invalid TestPlan policy.');
 }
 
 function assertUniqueIds(items: readonly TestPlanItem[]): void {
@@ -89,7 +93,13 @@ function assertUniqueArtifactPaths(artifacts: readonly GeneratedArtifact[]): voi
   }
 }
 
-function validateItem(item: TestPlanItem, policy: TestPlanPolicy, allowedBins: ReadonlySet<string>): void {
+function validateItem(
+  item: TestPlanItem,
+  generatedArtifacts: readonly GeneratedArtifact[],
+  policy: TestPlanPolicy,
+  allowedOrigins: ReadonlySet<string>,
+): void {
+  validateEvidence(item);
   if (item.risk.level === 'high' && item.evidence.length === 0) {
     throw new Error('Invalid TestPlan: every high-risk item requires machine evidence.');
   }
@@ -98,23 +108,29 @@ function validateItem(item: TestPlanItem, policy: TestPlanPolicy, allowedBins: R
   }
   switch (item.action.kind) {
     case 'native':
-      validateCommand(item.action.command, item, policy, allowedBins);
+      validateCommand(item.action.command, item, generatedArtifacts, policy);
       return;
     case 'http':
-      validateHttpUrl(item.action.url);
+      validateNetworkUrl(item.action.url, policy, allowedOrigins);
       validateHeaders(item.action.headers);
       return;
     case 'browser':
-      validateHttpUrl(item.action.baseUrl);
+      validateNetworkUrl(item.action.baseUrl, policy, allowedOrigins);
       if (item.action.routeMocks.length > 0 && policy.browserMocks !== 'allow') {
         throw new Error('Invalid TestPlan: browser route mocks are denied by policy.');
       }
-      for (const route of item.action.routeMocks) validateHeaders(route.headers);
-      if (item.action.start) validateCommand(item.action.start, item, policy, allowedBins);
+      for (const route of item.action.routeMocks) {
+        validateRouteMock(route.urlPattern, allowedOrigins);
+        validateHeaders(route.headers);
+      }
+      for (const step of item.action.steps) {
+        if (step.op === 'goto') validateRelativeSameOriginPath(step.path, 'browser goto');
+      }
+      if (item.action.start) validateCommand(item.action.start, item, generatedArtifacts, policy);
       return;
     case 'mock':
-      validateHttpUrl(item.action.journalUrl);
-      validateSafeText(item.action.request.path, 'mock request path');
+      validateNetworkUrl(item.action.journalUrl, policy, allowedOrigins);
+      validateRelativeSameOriginPath(item.action.request.path, 'mock request path');
       return;
   }
 }
@@ -122,15 +138,14 @@ function validateItem(item: TestPlanItem, policy: TestPlanPolicy, allowedBins: R
 function validateCommand(
   command: CommandSpec,
   item: TestPlanItem,
+  generatedArtifacts: readonly GeneratedArtifact[],
   policy: TestPlanPolicy,
-  allowedBins: ReadonlySet<string>,
 ): void {
   const normalizedBin = command.bin.toLowerCase();
   if (SHELL_BINS.has(normalizedBin)) throw new Error('Invalid TestPlan: shell execution is forbidden.');
   if (command.bin.startsWith('-') || !/^[A-Za-z0-9][A-Za-z0-9._+-]{0,255}$/.test(command.bin)) {
     throw new Error('Invalid TestPlan: command binary is malformed.');
   }
-  if (!allowedBins.has(command.bin)) throw new Error('Invalid TestPlan: command binary is not allowed by repository signals.');
   validateSafeText(command.bin, 'command binary');
   for (const argument of command.args) {
     validateSafeText(argument, 'command argument');
@@ -148,6 +163,7 @@ function validateCommand(
     : [policy.headRoot];
   validateSafeText(command.cwd, 'command working directory');
   for (const root of roots) assertSafeWorkingDirectory(root, command.cwd);
+  validateExecutableCommand(command, generatedArtifacts, policy.scan);
 }
 
 function validateSafeText(value: string, label: string): void {
@@ -164,7 +180,7 @@ function validateHeaders(headers: Record<string, string> | undefined): void {
   }
 }
 
-function validateHttpUrl(value: string): void {
+function parseHttpUrl(value: string): URL {
   let url: URL;
   try {
     url = new URL(value);
@@ -176,26 +192,156 @@ function validateHttpUrl(value: string): void {
   }
   if (url.username || url.password) throw new Error('Invalid TestPlan: URL credentials are forbidden.');
   if (!url.hostname || /[\u0000-\u0020\u007f]/.test(value)) throw new Error('Invalid TestPlan: URL is malformed.');
+  return url;
 }
 
-function deriveAllowedBins(scan: RepositoryScan): ReadonlySet<string> {
-  const bins = new Set<string>();
-  for (const command of scan.commands) {
-    if (isSafeDetectedBin(command.bin)) bins.add(command.bin);
+function validateExecutableCommand(
+  command: CommandSpec,
+  generatedArtifacts: readonly GeneratedArtifact[],
+  scan: RepositoryScan,
+): void {
+  const bin = command.bin.toLowerCase();
+  if (bin === 'node') {
+    if (command.args.some(isDangerousNodeArgument)) {
+      throw new Error('Invalid TestPlan: dangerous node evaluation or loader flags are forbidden.');
+    }
+    if (!hasManifest(scan, NODE_MANIFESTS) || command.args.length !== 1) {
+      throw new Error('Invalid TestPlan: node is limited to one declared generated script.');
+    }
+    const script = normalizeCommandPath(command.args[0] as string);
+    const generated = generatedArtifacts.some((artifact) => normalizeCommandPath(artifact.relativePath) === script
+      && artifact.purpose === 'test'
+      && /\.(?:cjs|mjs|js)$/.test(script));
+    if (!generated) throw new Error('Invalid TestPlan: node is limited to a declared generated script.');
+    return;
   }
+  const lowerArgs = command.args.map((argument) => argument.toLowerCase());
+  if (bin === 'npx' || (['npm', 'pnpm', 'yarn'].includes(bin) && lowerArgs.some((argument) => ['exec', 'x', 'dlx'].includes(argument)))) {
+    throw new Error('Invalid TestPlan: arbitrary execution through package-manager exec is forbidden.');
+  }
+  if (bin === 'uv' && lowerArgs.includes('run')) {
+    throw new Error('Invalid TestPlan: arbitrary execution through uv run is forbidden.');
+  }
+  if (bin === 'go' && lowerArgs.includes('run')) {
+    throw new Error('Invalid TestPlan: arbitrary execution through go run is forbidden.');
+  }
+  if (isExactDetectedCommand(command, scan.commands)) return;
+  if (bin === 'go' && hasManifest(scan, ['go.mod']) && isConservativeGoTest(command.args)) return;
+  if (bin === 'pytest' && hasManifest(scan, ['pyproject.toml', 'requirements.txt', 'pytest.ini']) && isConservativePytest(command.args)) return;
+  if (bin === 'mvn' && hasManifest(scan, ['pom.xml']) && isConservativeMavenTest(command.args)) return;
+  if (bin === 'gradle' && hasManifest(scan, ['build.gradle', 'build.gradle.kts', 'gradlew']) && isConservativeGradleTest(command.args)) return;
+  throw new Error('Invalid TestPlan: complete command is not allowed by repository command policy.');
+}
+
+function isDangerousNodeArgument(argument: string): boolean {
+  const lower = argument.toLowerCase();
+  return DANGEROUS_NODE_FLAGS.some((flag) => lower === flag
+    || lower.startsWith(`${flag}=`)
+    || ((flag === '-r' || flag === '-e' || flag === '-p') && lower.startsWith(flag) && lower.length > flag.length));
+}
+
+function isExactDetectedCommand(command: CommandSpec, detected: RepositoryScan['commands']): boolean {
+  return detected.some((candidate) => candidate.bin === command.bin
+    && normalizeCommandPath(candidate.cwd) === normalizeCommandPath(command.cwd)
+    && candidate.args.length === command.args.length
+    && candidate.args.every((argument, index) => argument === command.args[index]));
+}
+
+function hasManifest(scan: RepositoryScan, names: readonly string[]): boolean {
   const manifests = new Set(scan.relevantFiles.map((file) => basename(file.replaceAll('\\', '/'))));
-  for (const signal of MANIFEST_BINS) {
-    if (signal.manifests.some((manifest) => manifests.has(manifest))) bins.add(signal.bin);
-  }
-  return bins;
+  return names.some((name) => manifests.has(name));
 }
 
-function isSafeDetectedBin(bin: string): boolean {
-  return !SHELL_BINS.has(bin.toLowerCase())
-    && !bin.startsWith('-')
-    && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,255}$/.test(bin)
-    && !CONTROL_OPERATOR.test(bin)
-    && !INVALID_COMMAND_TEXT.test(bin);
+function normalizeCommandPath(value: string): string {
+  const normalized = value.replaceAll('\\', '/').split('/').filter((segment) => segment && segment !== '.');
+  if (normalized.includes('..') || isAbsolute(value) || win32.isAbsolute(value)) return '<invalid>';
+  return normalized.join('/') || '.';
+}
+
+function isConservativeGoTest(args: readonly string[]): boolean {
+  if (args[0] !== 'test') return false;
+  return args.slice(1).every((argument) => /^(?:\.\/?(?:\.\.\.)?|[A-Za-z0-9_./-]+|-(?:race|short|v)|-(?:run|count|timeout)=[A-Za-z0-9_./^$*+?=:-]+)$/.test(argument));
+}
+
+function isConservativePytest(args: readonly string[]): boolean {
+  if (args.length === 0) return true;
+  return args.every((argument) => /^(?:-q|-v|-x|--disable-warnings|--maxfail=[0-9]+|--tb=(?:auto|long|short|line|native|no)|(?:[A-Za-z0-9_.-]+\/)*(?:tests?|test_[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+_test)(?:\.py)?(?:::[A-Za-z0-9_\[\].-]+)*)$/.test(argument));
+}
+
+function isConservativeMavenTest(args: readonly string[]): boolean {
+  return args.includes('test') && args.every((argument) => argument === 'test' || ['-q', '-B', '--batch-mode', '-e'].includes(argument));
+}
+
+function isConservativeGradleTest(args: readonly string[]): boolean {
+  let hasTest = false;
+  for (const argument of args) {
+    if (argument === 'test' || /^:[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)*:test$/.test(argument)) {
+      hasTest = true;
+      continue;
+    }
+    if (!['--no-daemon', '--stacktrace', '--info'].includes(argument) && !/^--warning-mode=(?:all|fail|summary|none)$/.test(argument)) return false;
+  }
+  return hasTest;
+}
+
+function normalizeAllowedOrigins(policy: TestPlanPolicy): ReadonlySet<string> {
+  const origins = new Set<string>();
+  for (const configured of policy.allowedOrigins) {
+    const url = parseHttpUrl(configured);
+    if (url.pathname !== '/' || url.search || url.hash) throw new Error('Invalid TestPlan policy: allowedOrigins must contain origins only.');
+    if (isPrivateNetworkHost(url.hostname) && !policy.allowPrivateNetworkOrigins) {
+      throw new Error('Invalid TestPlan policy: private, link-local, and metadata origins require explicit private-network approval.');
+    }
+    origins.add(url.origin);
+  }
+  return origins;
+}
+
+function validateNetworkUrl(value: string, policy: TestPlanPolicy, allowedOrigins: ReadonlySet<string>): void {
+  const url = parseHttpUrl(value);
+  if (isPrivateNetworkHost(url.hostname) && !policy.allowPrivateNetworkOrigins) {
+    throw new Error('Invalid TestPlan: private, link-local, and metadata network targets are forbidden.');
+  }
+  if (!allowedOrigins.has(url.origin)) throw new Error('Invalid TestPlan: network origin is not allowed by policy.');
+}
+
+function isPrivateNetworkHost(rawHostname: string): boolean {
+  const hostname = rawHostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true;
+  const family = isIP(hostname);
+  if (family === 6) return hostname === '::1' || hostname.startsWith('fc') || hostname.startsWith('fd') || hostname.startsWith('fe8') || hostname.startsWith('fe9') || hostname.startsWith('fea') || hostname.startsWith('feb');
+  if (family !== 4) return false;
+  const [first = -1, second = -1] = hostname.split('.').map(Number);
+  return first === 0 || first === 10 || first === 127 || first === 169 && second === 254
+    || first === 172 && second >= 16 && second <= 31
+    || first === 192 && second === 168
+    || first === 100 && second >= 64 && second <= 127;
+}
+
+function validateRelativeSameOriginPath(value: string, label: string): void {
+  if (!value.startsWith('/') || value.startsWith('//') || /[\u0000\r\n]/.test(value)) {
+    throw new Error(`Invalid TestPlan: ${label} must be a relative same-origin path.`);
+  }
+  const parsed = new URL(value, 'https://relative.invalid');
+  if (parsed.origin !== 'https://relative.invalid') throw new Error(`Invalid TestPlan: ${label} must be a relative same-origin path.`);
+}
+
+function validateRouteMock(pattern: string, allowedOrigins: ReadonlySet<string>): void {
+  const origin = [...allowedOrigins].find((candidate) => pattern.startsWith(`${candidate}/`));
+  if (!origin) throw new Error('Invalid TestPlan: route mock origin is not allowed.');
+  const path = pattern.slice(origin.length);
+  const concrete = path.replaceAll('*', '');
+  if (path === '/' || path.startsWith('//') || concrete === '/' || concrete.split(/[?#]/)[0]?.split('/').filter(Boolean).length === 0) {
+    throw new Error('Invalid TestPlan: route mock must use a specific non-root path and cannot be a catch-all.');
+  }
+}
+
+function validateEvidence(item: TestPlanItem): void {
+  const compatible = ACTION_EVIDENCE[item.action.kind];
+  for (const requirement of item.evidence) {
+    const kind = typeof requirement === 'string' ? requirement : requirement.kind;
+    if (!compatible.has(kind)) throw new Error('Invalid TestPlan: evidence is incompatible with the selected action.');
+  }
 }
 
 function assertSafeWorkingDirectory(rootInput: string, cwd: string): void {

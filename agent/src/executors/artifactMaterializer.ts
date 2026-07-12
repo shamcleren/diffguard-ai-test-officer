@@ -15,7 +15,7 @@ export interface MaterializedArtifact {
 
 export type ArtifactWorkspace = Pick<
   WorkspaceHandle,
-  'generatedDir' | 'baseGeneratedDir' | 'preflightGenerated' | 'writeGenerated'
+  'generatedDir' | 'baseGeneratedDir' | 'preflightGenerated' | 'writeGenerated' | 'removeGenerated'
 >;
 
 export async function materializeArtifacts(
@@ -29,6 +29,7 @@ export async function materializeArtifacts(
   }));
   artifacts.sort((left, right) => compareCodeUnits(left.relativePath, right.relativePath));
   assertUniquePaths(artifacts);
+  assertPortablePathUniqueness(artifacts);
   const approvedGeneratedDir = revision === 'base' ? workspace.baseGeneratedDir : workspace.generatedDir;
   if (!approvedGeneratedDir) throw new Error('Base generated directory is unavailable.');
 
@@ -40,20 +41,43 @@ export async function materializeArtifacts(
   }
 
   const records: MaterializedArtifact[] = [];
-  for (const artifact of artifacts) {
-    try {
+  const written: string[] = [];
+  try {
+    for (const artifact of artifacts) {
       await workspace.writeGenerated(artifact.relativePath, artifact.content, revision);
-    } catch {
-      throw new Error('Unable to materialize an artifact in the generated workspace.');
+      written.push(artifact.relativePath);
+      records.push({
+        relativePath: artifact.relativePath,
+        sha256: createHash('sha256').update(artifact.content, 'utf8').digest('hex'),
+        size: Buffer.byteLength(artifact.content, 'utf8'),
+        purpose: artifact.purpose,
+      });
     }
-    records.push({
-      relativePath: artifact.relativePath,
-      sha256: createHash('sha256').update(artifact.content, 'utf8').digest('hex'),
-      size: Buffer.byteLength(artifact.content, 'utf8'),
-      purpose: artifact.purpose,
-    });
+  } catch {
+    const rollbackErrors: Error[] = [];
+    for (const relativePath of written.reverse()) {
+      try {
+        await workspace.removeGenerated(relativePath, revision);
+      } catch {
+        rollbackErrors.push(new Error('Generated artifact rollback failed.'));
+      }
+    }
+    const writeError = new Error('Unable to materialize an artifact in the generated workspace.');
+    if (rollbackErrors.length > 0) {
+      throw new AggregateError([writeError, ...rollbackErrors], 'Artifact materialization and rollback failed.');
+    }
+    throw writeError;
   }
   return records;
+}
+
+function assertPortablePathUniqueness(artifacts: readonly GeneratedArtifact[]): void {
+  const seen = new Set<string>();
+  for (const artifact of artifacts) {
+    const collisionKey = artifact.relativePath.normalize('NFC').toLowerCase();
+    if (seen.has(collisionKey)) throw new Error('Generated artifact path collision after NFC case-fold normalization.');
+    seen.add(collisionKey);
+  }
 }
 
 function parseArtifacts(input: unknown): GeneratedArtifact[] {

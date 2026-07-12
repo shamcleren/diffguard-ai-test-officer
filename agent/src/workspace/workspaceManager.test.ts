@@ -247,6 +247,24 @@ test('failed generated write removes its temporary file and can be retried', asy
   }
 });
 
+test('generated removal is idempotent and only removes files written by its handle', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-remove-'));
+  const handle = await new WorkspaceManager().prepare(localContext(root), 'remove');
+  const preExisting = join(handle.generatedDir, 'pre-existing.txt');
+  await writeFile(preExisting, 'preserve');
+  try {
+    await handle.writeGenerated('owned.txt', 'owned');
+    await handle.removeGenerated('pre-existing.txt');
+    assert.equal(await readFile(preExisting, 'utf8'), 'preserve');
+    await handle.removeGenerated('owned.txt');
+    await handle.removeGenerated('owned.txt');
+    await assert.rejects(access(join(handle.generatedDir, 'owned.txt')), /ENOENT/);
+  } finally {
+    await handle.cleanup();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('cleanup refuses a tampered ownership marker and preserves the directory', async () => {
   const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-owner-'));
   const handle = await new WorkspaceManager().prepare(localContext(root), 'owner');
