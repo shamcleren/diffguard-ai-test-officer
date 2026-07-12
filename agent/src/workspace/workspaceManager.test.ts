@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -259,6 +259,34 @@ test('generated removal is idempotent and only removes files written by its hand
     await handle.removeGenerated('owned.txt');
     await handle.removeGenerated('owned.txt');
     await assert.rejects(access(join(handle.generatedDir, 'owned.txt')), /ENOENT/);
+  } finally {
+    await handle.cleanup();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('generated removal quarantines before identity check and never deletes a swapped file', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-remove-swap-'));
+  let quarantine = '';
+  let stolen = '';
+  const manager = new WorkspaceManager({
+    afterGeneratedQuarantineInspect: async (quarantinePath, targetPath) => {
+      quarantine = quarantinePath;
+      stolen = `${quarantinePath}.stolen`;
+      await rename(quarantinePath, stolen);
+      await writeFile(quarantinePath, 'foreign-quarantine');
+      await writeFile(targetPath, 'foreign-target');
+    },
+  });
+  const handle = await manager.prepare(localContext(root), 'remove-swap');
+  try {
+    await handle.writeGenerated('owned.txt', 'owned');
+    await assert.rejects(handle.removeGenerated('owned.txt'), /rollback|identity|restore/i);
+    assert.equal(await readFile(join(handle.generatedDir, 'owned.txt'), 'utf8'), 'foreign-target');
+    assert.equal(await readFile(stolen, 'utf8'), 'owned');
+    const preserved = (await readdir(handle.generatedDir)).find((entry) => entry.startsWith('.diffguard-rollback-'));
+    assert.ok(preserved);
+    assert.equal(await readFile(join(handle.generatedDir, preserved), 'utf8'), 'foreign-quarantine');
   } finally {
     await handle.cleanup();
     await rm(root, { recursive: true, force: true });

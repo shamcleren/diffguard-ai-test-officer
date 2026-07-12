@@ -22,7 +22,35 @@ export const TEST_PLAN_LIMITS = Object.freeze({
 
 const nonEmptyText = (maximum: number) => z.string().trim().min(1).max(maximum);
 const boundedString = z.string().max(TEST_PLAN_LIMITS.stringCharacters);
-const relativePathString = nonEmptyText(4_096);
+const generatedPathSchema = z.string().min(1).max(4_096)
+  .regex(/^[A-Za-z0-9._/-]+$/, 'Generated artifact paths must use portable ASCII characters.')
+  .superRefine((value, context) => {
+    const segments = value.split('/');
+    if (segments.some((segment) => !segment || segment === '.' || segment === '..' || segment.length > 255)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'Generated artifact path segments are invalid.' });
+    }
+  });
+const jsonPointerSchema = z.string().max(2_048).superRefine((value, context) => {
+  if (/[\u0000-\u001f\u007f]/.test(value) || (value !== '' && !value.startsWith('/'))) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: 'JSON assertion path must be an RFC6901 pointer.' });
+    return;
+  }
+  const segments = value === '' ? [] : value.slice(1).split('/');
+  if (segments.length > 64) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: 'JSON pointer segment limit exceeded.' });
+    return;
+  }
+  for (const segment of segments) {
+    if (segment.length > 256 || /~(?![01])/.test(segment)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'JSON pointer segment is invalid.' });
+      continue;
+    }
+    const decoded = segment.replaceAll('~1', '/').replaceAll('~0', '~');
+    if (decoded === '__proto__' || decoded === 'prototype' || decoded === 'constructor') {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'JSON pointer contains a prototype-sensitive segment.' });
+    }
+  }
+});
 const envKey = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/);
 const httpMethod = z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 const machineEvidenceKind = z.enum([
@@ -77,12 +105,12 @@ const statusAssertionSchema = z.object({
 }).strict();
 const jsonEqualsAssertionSchema = z.object({
   kind: z.literal('jsonEquals'),
-  path: nonEmptyText(2_048),
+  path: jsonPointerSchema,
   equals: jsonValueSchema,
 }).strict();
 const jsonNumberRangeAssertionSchema = z.object({
   kind: z.literal('jsonNumberRange'),
-  path: nonEmptyText(2_048),
+  path: jsonPointerSchema,
   min: z.number().finite().optional(),
   max: z.number().finite().optional(),
 }).strict().refine((value) => value.min !== undefined || value.max !== undefined, {
@@ -92,12 +120,12 @@ const jsonNumberRangeAssertionSchema = z.object({
 });
 const jsonContainsAssertionSchema = z.object({
   kind: z.literal('jsonContains'),
-  path: nonEmptyText(2_048),
+  path: jsonPointerSchema,
   value: jsonValueSchema,
 }).strict();
 const jsonRequiredKeysAssertionSchema = z.object({
   kind: z.literal('jsonRequiredKeys'),
-  path: nonEmptyText(2_048),
+  path: jsonPointerSchema,
   keys: z.array(nonEmptyText(256)).min(1).max(64),
 }).strict();
 
@@ -118,7 +146,7 @@ export const BROWSER_STEP_SCHEMA = z.discriminatedUnion('op', [
   z.object({
     op: z.literal('assertRequestJson'),
     urlPattern: nonEmptyText(4_096),
-    path: nonEmptyText(2_048),
+    path: jsonPointerSchema,
     equals: jsonValueSchema,
   }).strict(),
 ]);
@@ -201,7 +229,7 @@ const evidenceRequirementSchema = z.union([
 ]);
 
 export const GENERATED_ARTIFACT_SCHEMA = z.object({
-  relativePath: relativePathString,
+  relativePath: generatedPathSchema,
   content: z.string().refine(
     (value) => Buffer.byteLength(value, 'utf8') <= TEST_PLAN_LIMITS.artifactBytes,
     'Generated artifact size limit exceeded.',

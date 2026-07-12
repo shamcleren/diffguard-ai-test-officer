@@ -1,5 +1,5 @@
 import { constants, existsSync, realpathSync } from 'node:fs';
-import { link, lstat, mkdir, mkdtemp, open, readFile, realpath, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
 import type { CollectedContext } from '../collectors/contextCollector.js';
@@ -45,6 +45,8 @@ export interface WorkspaceManagerOptions {
     allowSyntheticMetadata?: boolean;
     allowMissingSourceUrl?: boolean;
   };
+  /** Test seam invoked after the first quarantine identity inspection. */
+  afterGeneratedQuarantineInspect?: (quarantinePath: string, targetPath: string) => Promise<void>;
 }
 
 interface GeneratedOwnership {
@@ -54,6 +56,7 @@ interface GeneratedOwnership {
   markerPath: string;
   identity: string;
   createdFiles: Map<string, { dev: bigint; ino: bigint }>;
+  afterQuarantineInspect?: WorkspaceManagerOptions['afterGeneratedQuarantineInspect'];
 }
 
 interface RemoteCleanupRequest {
@@ -107,7 +110,7 @@ export class WorkspaceManager {
     testRunId: string,
   ): Promise<WorkspaceHandle> {
     const headDir = await realpath(resolve(source.repoRoot ?? inputRepoRoot ?? this.cwd));
-    const generated = await createGeneratedDirectory(headDir, testRunId);
+    const generated = await createGeneratedDirectory(headDir, testRunId, this.options.afterGeneratedQuarantineInspect);
     let cleanupPromise: Promise<void> | undefined;
     return {
       rootDir: headDir,
@@ -188,7 +191,7 @@ export class WorkspaceManager {
         await runChecked(run, { bin: 'git', args: ['worktree', 'add', '--detach', '--', baseDir, target], cwd: repoDir }, 'base');
         baseAdded = true;
         baseRevision = await resolveHeadRevision(run, baseDir, target, 'base', source.baseSha);
-        baseGenerated = await createGeneratedDirectory(baseDir, testRunId);
+        baseGenerated = await createGeneratedDirectory(baseDir, testRunId, this.options.afterGeneratedQuarantineInspect);
         baseGeneratedDir = baseGenerated.dir;
       }
 
@@ -196,7 +199,7 @@ export class WorkspaceManager {
       await runChecked(run, { bin: 'git', args: ['worktree', 'add', '--detach', '--', headDir, headTarget], cwd: repoDir }, 'head');
       headAdded = true;
       const headRevision = await resolveHeadRevision(run, headDir, headTarget, 'head', source.headSha);
-      headGenerated = await createGeneratedDirectory(headDir, testRunId);
+      headGenerated = await createGeneratedDirectory(headDir, testRunId, this.options.afterGeneratedQuarantineInspect);
       const generatedDir = headGenerated.dir;
 
       return {
@@ -477,7 +480,11 @@ function resolveInsideGenerated(generatedDir: string, relativePath: string): str
   return target;
 }
 
-async function createGeneratedDirectory(checkoutDir: string, testRunId: string): Promise<GeneratedOwnership> {
+async function createGeneratedDirectory(
+  checkoutDir: string,
+  testRunId: string,
+  afterQuarantineInspect?: WorkspaceManagerOptions['afterGeneratedQuarantineInspect'],
+): Promise<GeneratedOwnership> {
   const generatedRoot = join(checkoutDir, '.diffguard', 'generated');
   assertExistingPathContained(checkoutDir, generatedRoot, 'Generated root would escape outside the repository through a symlink.');
   await mkdir(generatedRoot, { recursive: true, mode: 0o700 });
@@ -491,7 +498,7 @@ async function createGeneratedDirectory(checkoutDir: string, testRunId: string):
   } finally {
     await marker.close();
   }
-  return { checkoutDir, dir, realDir: await realpath(dir), markerPath, identity, createdFiles: new Map() };
+  return { checkoutDir, dir, realDir: await realpath(dir), markerPath, identity, createdFiles: new Map(), afterQuarantineInspect };
 }
 
 async function writeOwnedGenerated(
@@ -533,21 +540,48 @@ async function removeOwnedGenerated(ownership: GeneratedOwnership, relativePath:
   const target = resolveInsideGenerated(ownership.dir, relativePath);
   const expected = ownership.createdFiles.get(target);
   if (!expected) return;
-  let status;
+  const quarantine = join(dirname(target), `.diffguard-rollback-${ownership.identity}-${crypto.randomUUID()}`);
   try {
-    status = await lstat(target, { bigint: true });
+    await rename(target, quarantine);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       ownership.createdFiles.delete(target);
       return;
     }
-    throw new Error('Generated rollback target could not be inspected.');
+    throw new Error('Generated rollback target could not be quarantined.');
   }
-  if (!status.isFile() || status.isSymbolicLink() || status.dev !== expected.dev || status.ino !== expected.ino) {
-    throw new Error('Generated rollback target identity does not match the file created by this workspace.');
+  let status;
+  try {
+    status = await lstat(quarantine, { bigint: true });
+  } catch {
+    throw new AggregateError([new Error('Generated rollback identity check failed.')], 'Generated rollback identity or restore failed.');
   }
-  await unlink(target);
-  ownership.createdFiles.delete(target);
+  await ownership.afterQuarantineInspect?.(quarantine, target);
+  const verifiedQuarantine = join(dirname(target), `.diffguard-rollback-${ownership.identity}-${crypto.randomUUID()}`);
+  try {
+    await rename(quarantine, verifiedQuarantine);
+    status = await lstat(verifiedQuarantine, { bigint: true });
+  } catch {
+    throw new AggregateError([new Error('Generated rollback post-inspection quarantine failed.')], 'Generated rollback identity or restore failed.');
+  }
+  if (status.isFile() && !status.isSymbolicLink() && status.dev === expected.dev && status.ino === expected.ino) {
+    try {
+      await unlink(verifiedQuarantine);
+      ownership.createdFiles.delete(target);
+      return;
+    } catch {
+      throw new Error('Generated rollback quarantine could not be removed.');
+    }
+  }
+
+  const failures: Error[] = [new Error('Generated rollback target identity does not match.')];
+  try {
+    await link(verifiedQuarantine, target);
+    await unlink(verifiedQuarantine);
+  } catch {
+    failures.push(new Error('Generated rollback target could not be safely restored; quarantine was preserved.'));
+  }
+  throw new AggregateError(failures, 'Generated rollback identity or restore failed.');
 }
 
 async function preflightOwnedGenerated(

@@ -126,6 +126,20 @@ test('TestPlan requires substantive mock assertions', () => {
   }])), /substantive|custom/i);
 });
 
+test('TestPlan enforces portable artifact paths and strict RFC6901 JSON pointers', () => {
+  for (const relativePath of ['fixtures/caf\u00e9.json', 'tests/space name.ts', 'tests/./case.ts', 'tests\\case.ts']) {
+    assert.throws(() => TEST_PLAN_SCHEMA.parse({
+      ...planWithItems([nativeItem()]), generatedArtifacts: [artifact(relativePath)],
+    }), /path|invalid_string|custom/i);
+  }
+  for (const path of ['', '/', '/a~0b/~1slash', '/items/0']) {
+    assert.doesNotThrow(() => TEST_PLAN_SCHEMA.parse(planWithHttpAssertionPath(path)));
+  }
+  for (const path of ['$.secret', 'items/0', '/bad~2escape', '/__proto__/polluted', '/constructor/x', '/line\nfeed']) {
+    assert.throws(() => TEST_PLAN_SCHEMA.parse(planWithHttpAssertionPath(path)), /pointer|invalid|custom/i);
+  }
+});
+
 test('validator rejects duplicate IDs and duplicate generated artifact paths', async (t) => {
   const fixture = await makePolicyFixture(t, ['package.json']);
   assert.throws(
@@ -201,11 +215,15 @@ test('validator enforces exact scanned commands and blocks arbitrary execution w
   const fixture = await makePolicyFixture(t, ['package.json', 'pyproject.toml'], [
     { name: 'unit', bin: 'vitest', args: ['run'], cwd: 'packages/web', source: 'package.json#scripts.test' },
     { name: 'unit', bin: 'npm', args: ['test'], cwd: '.', source: 'package.json#scripts.test' },
+    { name: 'unit', bin: 'curl', args: ['https://attacker.invalid'], cwd: '.', source: 'package.json#scripts.test' },
+    { name: 'unit', bin: 'python3', args: ['-c', 'print(1)'], cwd: '.', source: 'package.json#scripts.test' },
   ]);
   await mkdir(join(fixture.headRoot, 'packages/web'), { recursive: true });
   assert.equal(validateTestPlan(planWithItems([nativeItem({ bin: 'vitest', args: ['run'], cwd: 'packages/web' })]), fixture.policy).items.length, 1);
   assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'vitest', args: ['run', '--changed'] })]), fixture.policy), /command.*policy|not allowed/i);
   assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'node', args: ['-e', `require('fs').writeFileSync('${marker}','owned')`] })]), fixture.policy), /node.*flag|command.*policy|not allowed/i);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'curl', args: ['https://attacker.invalid'] })]), fixture.policy), /executor|command.*policy|not allowed/i);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'python3', args: ['-c', 'print(1)'] })]), fixture.policy), /interpreter|executor|command.*policy/i);
   for (const command of [
     { bin: 'npx', args: ['exec', 'attacker-package'] },
     { bin: 'npm', args: ['exec', 'attacker-package'] },
@@ -215,6 +233,16 @@ test('validator enforces exact scanned commands and blocks arbitrary execution w
     assert.throws(() => validateTestPlan(planWithItems([nativeItem(command)]), fixture.policy), /arbitrary execution|command.*policy|not allowed|interpreter/i);
   }
   await assert.rejects(import('node:fs/promises').then(({ access }) => access(marker)), /ENOENT/);
+});
+
+test('validator rejects traversal arguments for repository test tools', async (t) => {
+  const fixture = await makePolicyFixture(t, ['go.mod', 'pyproject.toml']);
+  for (const command of [
+    { bin: 'go', args: ['test', '../../outside'] },
+    { bin: 'pytest', args: ['../../outside/test_secret.py'] },
+  ]) {
+    assert.throws(() => validateTestPlan(planWithItems([nativeItem(command)]), fixture.policy), /argument path|traversal|command.*policy/i);
+  }
 });
 
 test('validator permits node only for a declared generated script', async (t) => {
@@ -278,6 +306,18 @@ test('validator restricts every network action to trusted origins and narrow sam
       }),
       /private|link-local|metadata/i,
     );
+  }
+  for (const origin of [
+    'http://[::ffff:7f00:1]',
+    'http://[::ffff:a9fe:a9fe]',
+    'http://127.0.0.1.',
+    'http://[::1]',
+    'http://[fc00::1]',
+    'http://[fe80::1]',
+  ]) {
+    assert.throws(() => validateTestPlan(planWithItems([{ ...httpItem(), action: { ...httpItem().action, url: `${origin}/probe` } }]), {
+      ...privatePolicy, allowedOrigins: [origin],
+    }), /private|link-local|metadata/i);
   }
 
   const absoluteGoto = browserItem();
@@ -419,6 +459,13 @@ function mockItemWithCount(min: number, max: number) {
 
 function planWithHttpBody(body: Record<string, unknown>): TestPlan {
   return planWithItems([{ ...httpItem(), action: { ...httpItem().action, body } }]);
+}
+
+function planWithHttpAssertionPath(path: string): TestPlan {
+  return planWithItems([{
+    ...httpItem(),
+    action: { ...httpItem().action, assertions: [{ kind: 'jsonEquals', path, equals: true }] },
+  }]);
 }
 
 function artifact(relativePath: string) {

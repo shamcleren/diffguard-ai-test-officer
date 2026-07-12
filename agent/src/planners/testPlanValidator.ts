@@ -27,6 +27,8 @@ const CONTROL_OPERATOR = /[;&|<>`]/;
 const INVALID_COMMAND_TEXT = /[\u0000\r\n]/;
 const NODE_MANIFESTS = ['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'];
 const DANGEROUS_NODE_FLAGS = ['-e', '--eval', '-p', '--print', '--require', '-r', '--import', '--loader', '--experimental-loader'];
+const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn']);
+const EXACT_EXECUTORS = new Set(['vitest', 'jest', 'eslint', 'tsc', 'playwright']);
 const ACTION_EVIDENCE: Readonly<Record<TestPlanItem['action']['kind'], ReadonlySet<string>>> = {
   native: new Set(['process-exit', 'process-output', 'native-exit', 'native-stdout']),
   http: new Set(['http-request', 'http-response', 'http-status', 'http-json']),
@@ -200,6 +202,8 @@ function validateExecutableCommand(
   generatedArtifacts: readonly GeneratedArtifact[],
   scan: RepositoryScan,
 ): void {
+  // This policy limits process shape. Task 8 must still sandbox the repository's
+  // own untrusted test/build code from unrestricted filesystem, env, and network access.
   const bin = command.bin.toLowerCase();
   if (bin === 'node') {
     if (command.args.some(isDangerousNodeArgument)) {
@@ -225,7 +229,19 @@ function validateExecutableCommand(
   if (bin === 'go' && lowerArgs.includes('run')) {
     throw new Error('Invalid TestPlan: arbitrary execution through go run is forbidden.');
   }
-  if (isExactDetectedCommand(command, scan.commands)) return;
+  if (['go', 'pytest', 'mvn', 'gradle'].includes(bin)) validateToolArgumentPaths(command.args);
+
+  const exact = findExactDetectedCommand(command, scan.commands);
+  if (exact) {
+    if (PACKAGE_MANAGERS.has(bin) && isSafePackageManagerCommand(command.args)) return;
+    if (EXACT_EXECUTORS.has(bin) && isSafeExactExecutorVerb(bin, command.args)) return;
+    if (bin === 'go' && isConservativeGoTest(command.args)) return;
+    if (bin === 'pytest' && isConservativePytest(command.args)) return;
+    if (bin === 'mvn' && isConservativeMavenTest(command.args)) return;
+    if (bin === 'gradle' && isConservativeGradleTest(command.args)) return;
+    throw new Error('Invalid TestPlan: scanned command uses an unsupported executor or verb.');
+  }
+  if (!isKnownCommandRoot(command.cwd, scan)) throw new Error('Invalid TestPlan: command cwd is not a detected component root.');
   if (bin === 'go' && hasManifest(scan, ['go.mod']) && isConservativeGoTest(command.args)) return;
   if (bin === 'pytest' && hasManifest(scan, ['pyproject.toml', 'requirements.txt', 'pytest.ini']) && isConservativePytest(command.args)) return;
   if (bin === 'mvn' && hasManifest(scan, ['pom.xml']) && isConservativeMavenTest(command.args)) return;
@@ -240,11 +256,38 @@ function isDangerousNodeArgument(argument: string): boolean {
     || ((flag === '-r' || flag === '-e' || flag === '-p') && lower.startsWith(flag) && lower.length > flag.length));
 }
 
-function isExactDetectedCommand(command: CommandSpec, detected: RepositoryScan['commands']): boolean {
-  return detected.some((candidate) => candidate.bin === command.bin
+function findExactDetectedCommand(command: CommandSpec, detected: RepositoryScan['commands']): RepositoryScan['commands'][number] | undefined {
+  return detected.find((candidate) => candidate.bin === command.bin
     && normalizeCommandPath(candidate.cwd) === normalizeCommandPath(command.cwd)
     && candidate.args.length === command.args.length
     && candidate.args.every((argument, index) => argument === command.args[index]));
+}
+
+function isSafePackageManagerCommand(args: readonly string[]): boolean {
+  return args.length === 1 && args[0] === 'test'
+    || args.length === 2 && args[0] === 'run' && /^[A-Za-z0-9:_-]+$/.test(args[1] as string);
+}
+
+function isSafeExactExecutorVerb(bin: string, args: readonly string[]): boolean {
+  if (bin === 'vitest') return args[0] === 'run';
+  if (bin === 'playwright') return args[0] === 'test';
+  return bin === 'jest' || bin === 'eslint' || bin === 'tsc';
+}
+
+function validateToolArgumentPaths(args: readonly string[]): void {
+  for (const argument of args) {
+    const normalized = argument.replaceAll('\\', '/');
+    if (isAbsolute(argument) || win32.isAbsolute(argument) || /(^|[=/:])\.\.($|[=/:])/.test(normalized) || /[\u0000\r\n]/.test(argument)) {
+      throw new Error('Invalid TestPlan: tool argument path traversal is forbidden.');
+    }
+  }
+}
+
+function isKnownCommandRoot(cwd: string, scan: RepositoryScan): boolean {
+  const normalized = normalizeCommandPath(cwd);
+  return normalized === '.'
+    || scan.components.some((component) => normalizeCommandPath(component.root) === normalized)
+    || scan.commands.some((command) => normalizeCommandPath(command.cwd) === normalized);
 }
 
 function hasManifest(scan: RepositoryScan, names: readonly string[]): boolean {
@@ -303,19 +346,70 @@ function validateNetworkUrl(value: string, policy: TestPlanPolicy, allowedOrigin
     throw new Error('Invalid TestPlan: private, link-local, and metadata network targets are forbidden.');
   }
   if (!allowedOrigins.has(url.origin)) throw new Error('Invalid TestPlan: network origin is not allowed by policy.');
+  // Static validation cannot prevent DNS rebinding or redirect pivots. Task 8
+  // must resolve and re-check every destination and every redirect hop at execution time.
 }
 
 function isPrivateNetworkHost(rawHostname: string): boolean {
-  const hostname = rawHostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const hostname = rawHostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
   if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true;
   const family = isIP(hostname);
-  if (family === 6) return hostname === '::1' || hostname.startsWith('fc') || hostname.startsWith('fd') || hostname.startsWith('fe8') || hostname.startsWith('fe9') || hostname.startsWith('fea') || hostname.startsWith('feb');
+  if (family === 6) {
+    const words = parseIpv6Words(hostname);
+    if (!words) return true;
+    if (words.every((word) => word === 0)) return true;
+    if (words.slice(0, 7).every((word) => word === 0) && words[7] === 1) return true;
+    const firstWord = words[0] ?? 0;
+    if ((firstWord & 0xfe00) === 0xfc00 || (firstWord & 0xffc0) === 0xfe80) return true;
+    if (words.slice(0, 5).every((word) => word === 0) && words[5] === 0xffff) {
+      return isPrivateIpv4([
+        (words[6] as number) >> 8,
+        (words[6] as number) & 0xff,
+        (words[7] as number) >> 8,
+        (words[7] as number) & 0xff,
+      ]);
+    }
+    return false;
+  }
   if (family !== 4) return false;
-  const [first = -1, second = -1] = hostname.split('.').map(Number);
+  return isPrivateIpv4(hostname.split('.').map(Number));
+}
+
+function isPrivateIpv4(parts: number[]): boolean {
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
+  const [first = -1, second = -1] = parts;
   return first === 0 || first === 10 || first === 127 || first === 169 && second === 254
     || first === 172 && second >= 16 && second <= 31
     || first === 192 && second === 168
     || first === 100 && second >= 64 && second <= 127;
+}
+
+function parseIpv6Words(address: string): number[] | undefined {
+  const halves = address.split('::');
+  if (halves.length > 2) return undefined;
+  const left = parseIpv6Side(halves[0] ?? '');
+  const right = parseIpv6Side(halves[1] ?? '');
+  if (!left || !right) return undefined;
+  if (halves.length === 1) return left.length === 8 ? left : undefined;
+  const omitted = 8 - left.length - right.length;
+  if (omitted < 1) return undefined;
+  return [...left, ...Array.from({ length: omitted }, () => 0), ...right];
+}
+
+function parseIpv6Side(side: string): number[] | undefined {
+  if (!side) return [];
+  const result: number[] = [];
+  for (const token of side.split(':')) {
+    if (token.includes('.')) {
+      const ipv4 = token.split('.').map(Number);
+      if (ipv4.length !== 4 || ipv4.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return undefined;
+      result.push(((ipv4[0] as number) << 8) | (ipv4[1] as number), ((ipv4[2] as number) << 8) | (ipv4[3] as number));
+    } else {
+      if (!/^[0-9a-f]{1,4}$/i.test(token)) return undefined;
+      result.push(Number.parseInt(token, 16));
+    }
+  }
+  return result;
 }
 
 function validateRelativeSameOriginPath(value: string, label: string): void {

@@ -42,8 +42,10 @@ export async function materializeArtifacts(
 
   const records: MaterializedArtifact[] = [];
   const written: string[] = [];
+  const attempted: string[] = [];
   try {
     for (const artifact of artifacts) {
+      attempted.push(artifact.relativePath);
       await workspace.writeGenerated(artifact.relativePath, artifact.content, revision);
       written.push(artifact.relativePath);
       records.push({
@@ -55,7 +57,8 @@ export async function materializeArtifacts(
     }
   } catch {
     const rollbackErrors: Error[] = [];
-    for (const relativePath of written.reverse()) {
+    const rollbackPaths = [...new Set([...written, ...attempted])].reverse();
+    for (const relativePath of rollbackPaths) {
       try {
         await workspace.removeGenerated(relativePath, revision);
       } catch {

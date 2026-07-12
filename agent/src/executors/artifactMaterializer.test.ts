@@ -123,15 +123,29 @@ test('materializer path and symlink preflight failures happen before any artifac
   await assert.rejects(access(join(fixture.workspace.generatedDir, 'a-new.ts')), /ENOENT/);
 });
 
-test('materializer rejects NFC and case-folded path collisions before writing', async (t) => {
+test('materializer rejects ASCII case-folded path collisions before writing', async (t) => {
   for (const paths of [
     ['tests/A.spec.ts', 'tests/a.spec.ts'],
-    ['fixtures/caf\u00e9.json', 'fixtures/cafe\u0301.json'],
   ]) {
     const fixture = await localWorkspace(t);
     await assert.rejects(materializeArtifacts(paths.map((path) => artifact(path)), fixture.workspace), /collision|duplicate/i);
     for (const path of paths) await assert.rejects(access(join(fixture.workspace.generatedDir, path)), /ENOENT/);
   }
+});
+
+test('materializer rolls back an attempted path when publication succeeds before write rejects', async () => {
+  const files = new Set<string>();
+  const removed: string[] = [];
+  const workspace = rollbackWorkspace({
+    async write(relativePath) {
+      files.add(relativePath);
+      throw new Error('post-publish cleanup failed');
+    },
+    async remove(relativePath) { removed.push(relativePath); files.delete(relativePath); },
+  });
+  await assert.rejects(materializeArtifacts([artifact('published.ts')], workspace), /materialize/i);
+  assert.deepEqual(removed, ['published.ts']);
+  assert.deepEqual([...files], []);
 });
 
 test('materializer rolls back earlier writes when a later write fails', async () => {
