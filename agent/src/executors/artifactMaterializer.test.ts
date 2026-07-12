@@ -30,8 +30,9 @@ test('materializer prevalidates every artifact before any write', async () => {
   const workspace = {
     generatedDir: '/approved/generated',
     resolveGenerated(relativePath: string) { return join('/approved/generated', relativePath); },
+    async preflightGenerated(relativePath: string) { return join('/approved/generated', relativePath); },
     async writeGenerated(relativePath: string) { writes.push(relativePath); return join('/approved/generated', relativePath); },
-  } as Pick<WorkspaceHandle, 'generatedDir' | 'resolveGenerated' | 'writeGenerated'>;
+  } as Pick<WorkspaceHandle, 'generatedDir' | 'preflightGenerated' | 'resolveGenerated' | 'writeGenerated'>;
 
   await assert.rejects(
     materializeArtifacts([artifact('valid.ts'), artifact('../escape.ts')], workspace),
@@ -82,14 +83,42 @@ test('materializer uses the base generated boundary for base revision writes', a
     resolveGenerated(relativePath: string, revision?: string) {
       return join(revision === 'base' ? '/approved/base-generated' : '/approved/head-generated', relativePath);
     },
+    async preflightGenerated(relativePath: string, revision?: string) {
+      return join(revision === 'base' ? '/approved/base-generated' : '/approved/head-generated', relativePath);
+    },
     async writeGenerated(relativePath: string, _content: string | Uint8Array, revision?: string) {
       writes.push({ path: relativePath, revision });
       return join(revision === 'base' ? '/approved/base-generated' : '/approved/head-generated', relativePath);
     },
-  } as Pick<WorkspaceHandle, 'generatedDir' | 'baseGeneratedDir' | 'resolveGenerated' | 'writeGenerated'>;
+  } as Pick<WorkspaceHandle, 'generatedDir' | 'baseGeneratedDir' | 'preflightGenerated' | 'resolveGenerated' | 'writeGenerated'>;
 
   await materializeArtifacts([artifact('tests/base.ts')], workspace, 'base');
   assert.deepEqual(writes, [{ path: 'tests/base.ts', revision: 'base' }]);
+});
+
+test('materializer detects every existing target before its first artifact write', async (t) => {
+  const fixture = await localWorkspace(t);
+  await fixture.workspace.writeGenerated('z-existing.ts', 'occupied');
+
+  await assert.rejects(
+    materializeArtifacts([artifact('a-new.ts', 'new'), artifact('z-existing.ts', 'replace')], fixture.workspace),
+    /exist|generated workspace/i,
+  );
+  await assert.rejects(access(join(fixture.workspace.generatedDir, 'a-new.ts')), /ENOENT/);
+  assert.equal(await readFile(join(fixture.workspace.generatedDir, 'z-existing.ts'), 'utf8'), 'occupied');
+});
+
+test('materializer path and symlink preflight failures happen before any artifact write', async (t) => {
+  const fixture = await localWorkspace(t);
+  const outside = await mkdtemp(join(tmpdir(), 'artifact-preflight-outside-'));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await symlink(outside, join(fixture.workspace.generatedDir, 'linked'));
+
+  await assert.rejects(
+    materializeArtifacts([artifact('a-new.ts', 'new'), artifact('linked/escape.ts', 'escape')], fixture.workspace),
+    /symlink|escape|generated/i,
+  );
+  await assert.rejects(access(join(fixture.workspace.generatedDir, 'a-new.ts')), /ENOENT/);
 });
 
 function artifact(relativePath: string, content = 'export {};', purpose: GeneratedArtifact['purpose'] = 'test'): GeneratedArtifact {

@@ -15,7 +15,7 @@ export interface MaterializedArtifact {
 
 export type ArtifactWorkspace = Pick<
   WorkspaceHandle,
-  'generatedDir' | 'baseGeneratedDir' | 'resolveGenerated' | 'writeGenerated'
+  'generatedDir' | 'baseGeneratedDir' | 'preflightGenerated' | 'writeGenerated'
 >;
 
 export async function materializeArtifacts(
@@ -32,10 +32,10 @@ export async function materializeArtifacts(
   const approvedGeneratedDir = revision === 'base' ? workspace.baseGeneratedDir : workspace.generatedDir;
   if (!approvedGeneratedDir) throw new Error('Base generated directory is unavailable.');
 
-  // Resolve every destination before the first mutation. WorkspaceHandle owns
+  // Preflight every destination before the first mutation. WorkspaceHandle owns
   // the realpath/symlink boundary; callers cannot substitute arbitrary repo paths.
   for (const artifact of artifacts) {
-    const target = workspace.resolveGenerated(artifact.relativePath, revision);
+    const target = await workspace.preflightGenerated(artifact.relativePath, revision);
     assertResolvedInside(approvedGeneratedDir, target);
   }
 

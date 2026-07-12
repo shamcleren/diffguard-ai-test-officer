@@ -19,6 +19,8 @@ export interface WorkspaceHandle {
   source: NonNullable<CollectedContext['source']>;
   /** Read-only path locator. Use writeGenerated for security-sensitive writes. */
   resolveGenerated(relativePath: string, revision?: WorkspaceRevision): string;
+  /** Read-only validation that the generated target is safe and absent. */
+  preflightGenerated(relativePath: string, revision?: WorkspaceRevision): Promise<string>;
   /**
    * Creates a new file through an exclusive same-directory temporary file and
    * atomic publish. Node does not expose openat-style directory handles, so a
@@ -114,6 +116,10 @@ export class WorkspaceManager {
         if (revision === 'base') throw new Error('Base generated workspace is unavailable for a local source.');
         return resolveInsideGenerated(generated.dir, relativePath);
       },
+      preflightGenerated: (relativePath, revision = 'head') => {
+        if (revision === 'base') return Promise.reject(new Error('Base generated workspace is unavailable for a local source.'));
+        return preflightOwnedGenerated(generated, relativePath);
+      },
       writeGenerated: (relativePath, data, revision = 'head') => {
         if (revision === 'base') return Promise.reject(new Error('Base generated workspace is unavailable for a local source.'));
         return writeOwnedGenerated(generated, relativePath, data);
@@ -202,6 +208,13 @@ export class WorkspaceManager {
             return resolveInsideGenerated(baseGeneratedDir, relativePath);
           }
           return resolveInsideGenerated(generatedDir, relativePath);
+        },
+        preflightGenerated: (relativePath, revision = 'head') => {
+          if (revision === 'base') {
+            if (!baseGenerated) return Promise.reject(new Error('Base generated workspace is unavailable because the source has no base revision.'));
+            return preflightOwnedGenerated(baseGenerated, relativePath);
+          }
+          return preflightOwnedGenerated(headGenerated as GeneratedOwnership, relativePath);
         },
         writeGenerated: (relativePath, data, revision = 'head') => {
           if (revision === 'base') {
@@ -495,6 +508,38 @@ async function writeOwnedGenerated(
     }
   }
   return target;
+}
+
+async function preflightOwnedGenerated(
+  ownership: GeneratedOwnership,
+  relativePath: string,
+): Promise<string> {
+  await assertGeneratedOwnership(ownership);
+  const target = resolveInsideGenerated(ownership.dir, relativePath);
+  const segments = relativePath.split(/[\\/]/).slice(0, -1);
+  let parent = ownership.dir;
+  for (const segment of segments) {
+    parent = join(parent, segment);
+    try {
+      const status = await lstat(parent);
+      if (status.isSymbolicLink() || !status.isDirectory()) {
+        throw new Error('Generated parent must be a real directory, not a symlink.');
+      }
+      if (!isWithin(ownership.realDir, await realpath(parent))) {
+        throw new Error('Generated parent would escape through a symlink.');
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return target;
+      throw error;
+    }
+  }
+  try {
+    await lstat(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return target;
+    throw error;
+  }
+  throw new Error('Generated artifact target already exists.');
 }
 
 async function ensureSafeGeneratedParents(ownership: GeneratedOwnership, relativePath: string): Promise<void> {

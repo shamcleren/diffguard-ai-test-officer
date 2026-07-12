@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { RepositoryScan } from '../scanners/repositoryScanner.js';
-import { TEST_PLAN_SCHEMA, type TestPlan } from './testPlan.js';
+import { TEST_PLAN_LIMITS, TEST_PLAN_SCHEMA, type TestPlan } from './testPlan.js';
 import { validateTestPlan, type TestPlanPolicy } from './testPlanValidator.js';
 
 test('TestPlan accepts generic native, HTTP, browser, and mock actions without demo IDs', () => {
@@ -66,6 +66,40 @@ test('TestPlan rejects inverted numeric and request-count ranges', () => {
       assertions: { count: { min: 2, max: 1 } },
     },
   }])), /range|custom/i);
+});
+
+test('TestPlan bounds mock request counts to finite safe policy values', () => {
+  for (const count of [0, TEST_PLAN_LIMITS.mockRequestCount]) {
+    const parsed = TEST_PLAN_SCHEMA.parse(planWithItems([mockItemWithCount(count, count)]));
+    assert.equal(parsed.items[0]?.action.kind, 'mock');
+  }
+  for (const count of [
+    TEST_PLAN_LIMITS.mockRequestCount + 1,
+    Number.MAX_SAFE_INTEGER + 1,
+    1e100,
+  ]) {
+    assert.throws(() => TEST_PLAN_SCHEMA.parse(planWithItems([mockItemWithCount(count, count)])), /too_big|finite|safe|schema/i);
+  }
+  assert.throws(() => TEST_PLAN_SCHEMA.parse(planWithItems([mockItemWithCount(2, 1)])), /range|custom/i);
+});
+
+test('TestPlan bounds JSON property keys before canonical serialization', () => {
+  const atCharacterLimit = 'a'.repeat(TEST_PLAN_LIMITS.jsonKeyCharacters);
+  const atByteLimit = '😀'.repeat(TEST_PLAN_LIMITS.jsonKeyBytes / Buffer.byteLength('😀'));
+  for (const key of [atCharacterLimit, atByteLimit]) {
+    const parsed = TEST_PLAN_SCHEMA.parse(planWithHttpBody({ [key]: true }));
+    assert.equal(parsed.items[0]?.action.kind, 'http');
+  }
+
+  assert.throws(() => TEST_PLAN_SCHEMA.parse(planWithHttpBody({ ['k'.repeat(40_000)]: true })), /JSON property key.*limit/i);
+  assert.throws(
+    () => TEST_PLAN_SCHEMA.parse(planWithHttpBody({ ['界'.repeat(Math.floor(TEST_PLAN_LIMITS.jsonKeyBytes / 3) + 1)]: true })),
+    /JSON property key.*byte/i,
+  );
+  const aggregateKeys = Object.fromEntries(
+    Array.from({ length: 140 }, (_, index) => [`${String(index).padStart(3, '0')}-${'k'.repeat(8_000)}`, true]),
+  );
+  assert.throws(() => TEST_PLAN_SCHEMA.parse(planWithHttpBody(aggregateKeys)), /TestPlan size limit/i);
 });
 
 test('validator rejects duplicate IDs and duplicate generated artifact paths', async (t) => {
@@ -258,6 +292,17 @@ function mockItem() {
       assertions: { count: { min: 1, max: 1 }, body: [{ kind: 'jsonEquals' as const, path: '/query', equals: 'test' }] },
     },
   };
+}
+
+function mockItemWithCount(min: number, max: number) {
+  return {
+    ...mockItem(),
+    action: { ...mockItem().action, assertions: { count: { min, max } } },
+  };
+}
+
+function planWithHttpBody(body: Record<string, unknown>): TestPlan {
+  return planWithItems([{ ...httpItem(), action: { ...httpItem().action, body } }]);
 }
 
 function artifact(relativePath: string) {

@@ -14,6 +14,9 @@ export const TEST_PLAN_LIMITS = Object.freeze({
   browserSteps: 100,
   routeMocks: 50,
   jsonCollectionItems: 256,
+  jsonKeyCharacters: 8_192,
+  jsonKeyBytes: 16_384,
+  mockRequestCount: 10_000,
 });
 
 const nonEmptyText = (maximum: number) => z.string().trim().min(1).max(maximum);
@@ -161,8 +164,8 @@ const mockActionSchema = z.object({
   }).strict(),
   assertions: z.object({
     count: z.object({
-      min: z.number().int().nonnegative(),
-      max: z.number().int().nonnegative().optional(),
+      min: z.number().finite().int().safe().nonnegative().max(TEST_PLAN_LIMITS.mockRequestCount),
+      max: z.number().finite().int().safe().nonnegative().max(TEST_PLAN_LIMITS.mockRequestCount).optional(),
     }).strict().refine((value) => value.max === undefined || value.min <= value.max, {
       message: 'A mock request-count range minimum must not exceed its maximum.',
     }).optional(),
@@ -290,6 +293,15 @@ function assertBoundedPlainData(root: unknown): void {
     }
     for (const key of Reflect.ownKeys(current.value)) {
       if (typeof key !== 'string') throw new Error('TestPlan symbol keys are not supported.');
+      if (key.length > TEST_PLAN_LIMITS.jsonKeyCharacters) {
+        throw new Error('TestPlan JSON property key character limit exceeded.');
+      }
+      const keyBytes = Buffer.byteLength(key, 'utf8');
+      if (keyBytes > TEST_PLAN_LIMITS.jsonKeyBytes) {
+        throw new Error('TestPlan JSON property key byte limit exceeded.');
+      }
+      stringBytes += keyBytes;
+      if (stringBytes > TEST_PLAN_LIMITS.planBytes) throw new Error('TestPlan size limit exceeded.');
       if (key === '__proto__' || key === 'prototype' || key === 'constructor') {
         throw new Error('TestPlan contains an unsafe object key.');
       }
