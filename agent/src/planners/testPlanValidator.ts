@@ -233,8 +233,10 @@ function validateExecutableCommand(
 
   const exact = findExactDetectedCommand(command, scan.commands);
   if (exact) {
-    if (PACKAGE_MANAGERS.has(bin) && isSafePackageManagerCommand(command.args)) return;
-    if (EXACT_EXECUTORS.has(bin) && isSafeExactExecutorVerb(bin, command.args)) return;
+    if (PACKAGE_MANAGERS.has(bin)) {
+      throw new Error('Invalid TestPlan: package-manager scripts are untrusted hidden commands and require the Task 8 sandbox.');
+    }
+    if (EXACT_EXECUTORS.has(bin) && isSafeExactExecutorArgv(bin, command.args)) return;
     if (bin === 'go' && isConservativeGoTest(command.args)) return;
     if (bin === 'pytest' && isConservativePytest(command.args)) return;
     if (bin === 'mvn' && isConservativeMavenTest(command.args)) return;
@@ -263,15 +265,84 @@ function findExactDetectedCommand(command: CommandSpec, detected: RepositoryScan
     && candidate.args.every((argument, index) => argument === command.args[index]));
 }
 
-function isSafePackageManagerCommand(args: readonly string[]): boolean {
-  return args.length === 1 && args[0] === 'test'
-    || args.length === 2 && args[0] === 'run' && /^[A-Za-z0-9:_-]+$/.test(args[1] as string);
+function isSafeExactExecutorArgv(bin: string, args: readonly string[]): boolean {
+  if (bin === 'eslint') return safeEslintArgs(args);
+  if (bin === 'tsc') return safeTscArgs(args);
+  if (bin === 'jest') return safeJestArgs(args);
+  if (bin === 'vitest') return args[0] === 'run' && args.slice(1).every(isSafeTestPosition);
+  if (bin === 'playwright') return safePlaywrightArgs(args);
+  return false;
 }
 
-function isSafeExactExecutorVerb(bin: string, args: readonly string[]): boolean {
-  if (bin === 'vitest') return args[0] === 'run';
-  if (bin === 'playwright') return args[0] === 'test';
-  return bin === 'jest' || bin === 'eslint' || bin === 'tsc';
+function safeEslintArgs(args: readonly string[]): boolean {
+  const forbidden = /^(?:--fix(?:-dry-run)?|--output-file|-o|--cache(?:-location)?)(?:=|$)/;
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index] as string;
+    if (forbidden.test(argument)) return false;
+    if (['--quiet', '--no-error-on-unmatched-pattern', '--no-warn-ignored'].includes(argument)) continue;
+    if (argument === '--max-warnings') {
+      if (!/^-?[0-9]+$/.test(args[++index] ?? '')) return false;
+      continue;
+    }
+    if (argument === '--ext') {
+      if (!/^\.[A-Za-z0-9]+(?:,\.[A-Za-z0-9]+)*$/.test(args[++index] ?? '')) return false;
+      continue;
+    }
+    if (argument === '-c' || argument === '--config') {
+      if (!isSafeRelativeToolPath(args[++index] ?? '')) return false;
+      continue;
+    }
+    if (argument.startsWith('-') || !isSafeRelativeToolPath(argument)) return false;
+  }
+  return args.length > 0;
+}
+
+function safeTscArgs(args: readonly string[]): boolean {
+  if (!args.includes('--noEmit')) return false;
+  const forbidden = /^(?:--outDir|--outFile|--declarationDir|--tsBuildInfoFile|--generateTrace|--build|-b)(?:=|$)/;
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index] as string;
+    if (forbidden.test(argument)) return false;
+    if (['--noEmit', '--pretty', '--skipLibCheck', '--strict'].includes(argument)) continue;
+    if (argument === '-p' || argument === '--project') {
+      if (!isSafeRelativeToolPath(args[++index] ?? '')) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function safeJestArgs(args: readonly string[]): boolean {
+  const forbidden = /^(?:-u|--updateSnapshot|--outputFile|--json)(?:=|$)/;
+  return args.every((argument) => !forbidden.test(argument)
+    && (['--runInBand', '--ci', '--passWithNoTests'].includes(argument) || isSafeTestPosition(argument)));
+}
+
+function safePlaywrightArgs(args: readonly string[]): boolean {
+  if (args[0] !== 'test') return false;
+  const forbidden = /^(?:--update-snapshots|--output|--reporter)(?:=|$)/;
+  for (let index = 1; index < args.length; index += 1) {
+    const argument = args[index] as string;
+    if (forbidden.test(argument)) return false;
+    if (argument === '--headed') continue;
+    if (argument === '--config') {
+      if (!isSafeRelativeToolPath(args[++index] ?? '')) return false;
+      continue;
+    }
+    if (argument.startsWith('-') || !isSafeRelativeToolPath(argument)) return false;
+  }
+  return true;
+}
+
+function isSafeTestPosition(value: string): boolean {
+  return !value.startsWith('-') && isSafeRelativeToolPath(value);
+}
+
+function isSafeRelativeToolPath(value: string): boolean {
+  const normalized = value.replaceAll('\\', '/');
+  return Boolean(value) && !isAbsolute(value) && !win32.isAbsolute(value)
+    && !/(^|\/)\.\.($|\/)/.test(normalized) && !/[\u0000\r\n]/.test(value);
 }
 
 function validateToolArgumentPaths(args: readonly string[]): void {

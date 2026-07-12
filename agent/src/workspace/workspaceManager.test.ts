@@ -284,9 +284,25 @@ test('generated removal quarantines before identity check and never deletes a sw
     await assert.rejects(handle.removeGenerated('owned.txt'), /rollback|identity|restore/i);
     assert.equal(await readFile(join(handle.generatedDir, 'owned.txt'), 'utf8'), 'foreign-target');
     assert.equal(await readFile(stolen, 'utf8'), 'owned');
-    const preserved = (await readdir(handle.generatedDir)).find((entry) => entry.startsWith('.diffguard-rollback-'));
-    assert.ok(preserved);
-    assert.equal(await readFile(join(handle.generatedDir, preserved), 'utf8'), 'foreign-quarantine');
+    const preserved = (await readdir(handle.generatedDir)).filter((entry) => entry.startsWith('.diffguard-rollback-'));
+    const contents = await Promise.all(preserved.map((entry) => readFile(join(handle.generatedDir, entry), 'utf8')));
+    assert.ok(contents.includes('foreign-quarantine'));
+  } finally {
+    await handle.cleanup();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('execution seal permanently rejects generated workspace mutation', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-seal-'));
+  const handle = await new WorkspaceManager().prepare(localContext(root), 'seal');
+  try {
+    await handle.writeGenerated('before.txt', 'owned');
+    handle.markExecutionStarted();
+    handle.markExecutionStarted();
+    await assert.rejects(handle.preflightGenerated('after.txt'), /execution.*started|sealed/i);
+    await assert.rejects(handle.writeGenerated('after.txt', 'blocked'), /execution.*started|sealed/i);
+    await assert.rejects(handle.removeGenerated('before.txt'), /execution.*started|sealed/i);
   } finally {
     await handle.cleanup();
     await rm(root, { recursive: true, force: true });

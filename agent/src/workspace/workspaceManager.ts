@@ -24,6 +24,14 @@ export interface WorkspaceHandle {
   /** Removes only a regular file created by this handle; pre-existing files are untouched. */
   removeGenerated(relativePath: string, revision?: WorkspaceRevision): Promise<void>;
   /**
+   * Irreversibly closes generated mutation before any untrusted runner starts.
+   * Task 8/9 must call this after materialization and before process/browser launch.
+   * Node lacks openat/unlinkat, so this lifecycle boundary cannot eliminate the
+   * final path-operation race against a malicious same-UID external process;
+   * platform directory-handle primitives remain a future hardening capability.
+   */
+  markExecutionStarted(): void;
+  /**
    * Creates a new file through an exclusive same-directory temporary file and
    * atomic publish. Node does not expose openat-style directory handles, so a
    * privileged concurrent parent-directory symlink swap remains a residual
@@ -57,6 +65,7 @@ interface GeneratedOwnership {
   identity: string;
   createdFiles: Map<string, { dev: bigint; ino: bigint }>;
   afterQuarantineInspect?: WorkspaceManagerOptions['afterGeneratedQuarantineInspect'];
+  sealed: boolean;
 }
 
 interface RemoteCleanupRequest {
@@ -130,6 +139,7 @@ export class WorkspaceManager {
         if (revision === 'base') return Promise.reject(new Error('Base generated workspace is unavailable for a local source.'));
         return removeOwnedGenerated(generated, relativePath);
       },
+      markExecutionStarted: () => { generated.sealed = true; },
       writeGenerated: (relativePath, data, revision = 'head') => {
         if (revision === 'base') return Promise.reject(new Error('Base generated workspace is unavailable for a local source.'));
         return writeOwnedGenerated(generated, relativePath, data);
@@ -232,6 +242,10 @@ export class WorkspaceManager {
             return removeOwnedGenerated(baseGenerated, relativePath);
           }
           return removeOwnedGenerated(headGenerated as GeneratedOwnership, relativePath);
+        },
+        markExecutionStarted: () => {
+          if (baseGenerated) baseGenerated.sealed = true;
+          (headGenerated as GeneratedOwnership).sealed = true;
         },
         writeGenerated: (relativePath, data, revision = 'head') => {
           if (revision === 'base') {
@@ -498,7 +512,16 @@ async function createGeneratedDirectory(
   } finally {
     await marker.close();
   }
-  return { checkoutDir, dir, realDir: await realpath(dir), markerPath, identity, createdFiles: new Map(), afterQuarantineInspect };
+  return {
+    checkoutDir,
+    dir,
+    realDir: await realpath(dir),
+    markerPath,
+    identity,
+    createdFiles: new Map(),
+    afterQuarantineInspect,
+    sealed: false,
+  };
 }
 
 async function writeOwnedGenerated(
@@ -506,6 +529,7 @@ async function writeOwnedGenerated(
   relativePath: string,
   data: string | Uint8Array,
 ): Promise<string> {
+  assertGeneratedMutationOpen(ownership);
   await assertGeneratedOwnership(ownership);
   const target = resolveInsideGenerated(ownership.dir, relativePath);
   await ensureSafeGeneratedParents(ownership, relativePath);
@@ -536,6 +560,7 @@ async function writeOwnedGenerated(
 }
 
 async function removeOwnedGenerated(ownership: GeneratedOwnership, relativePath: string): Promise<void> {
+  assertGeneratedMutationOpen(ownership);
   await assertGeneratedOwnership(ownership);
   const target = resolveInsideGenerated(ownership.dir, relativePath);
   const expected = ownership.createdFiles.get(target);
@@ -588,6 +613,7 @@ async function preflightOwnedGenerated(
   ownership: GeneratedOwnership,
   relativePath: string,
 ): Promise<string> {
+  assertGeneratedMutationOpen(ownership);
   await assertGeneratedOwnership(ownership);
   const target = resolveInsideGenerated(ownership.dir, relativePath);
   const segments = relativePath.split(/[\\/]/).slice(0, -1);
@@ -614,6 +640,10 @@ async function preflightOwnedGenerated(
     throw error;
   }
   throw new Error('Generated artifact target already exists.');
+}
+
+function assertGeneratedMutationOpen(ownership: GeneratedOwnership): void {
+  if (ownership.sealed) throw new Error('Generated workspace is sealed because execution has started.');
 }
 
 async function ensureSafeGeneratedParents(ownership: GeneratedOwnership, relativePath: string): Promise<void> {

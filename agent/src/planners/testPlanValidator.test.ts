@@ -182,18 +182,19 @@ test('validator rejects shell execution, control operators, env values, and unap
 
 test('validator gates fixed binaries on repository manifest/runtime signals', async (t) => {
   const noSignals = await makePolicyFixture(t, [], []);
-  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'npm' })]), noSignals.policy), /command.*not allowed/i);
-  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'go' })]), noSignals.policy), /command.*not allowed/i);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'npm' })]), noSignals.policy), /command.*not allowed|package-manager/i);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'go', args: ['test'] })]), noSignals.policy), /command.*not allowed/i);
 
   const node = await makePolicyFixture(t, ['package.json']);
-  assert.equal(validateTestPlan(planWithItems([nativeItem({ bin: 'npm' })]), node.policy).items.length, 1);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'npm', args: ['test'] })]), node.policy), /package-manager|executor|policy/i);
+  assert.equal(validateTestPlan(planWithItems([nativeItem()]), node.policy).items.length, 1);
   assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'pytest' })]), node.policy), /command.*not allowed/i);
 
   const languages = await makePolicyFixture(t, ['go.mod', 'pyproject.toml', 'pom.xml', 'build.gradle']);
-  for (const bin of ['go', 'pytest', 'mvn', 'gradle']) {
-    assert.equal(validateTestPlan(planWithItems([nativeItem({ bin })]), languages.policy).items.length, 1, bin);
+  for (const [bin, args] of [['go', ['test']], ['pytest', ['tests']], ['mvn', ['test']], ['gradle', ['test']]] as const) {
+    assert.equal(validateTestPlan(planWithItems([nativeItem({ bin, args: [...args] })]), languages.policy).items.length, 1, bin);
   }
-  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'uv' })]), languages.policy), /command.*not allowed/i);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'uv' })]), languages.policy), /command.*not allowed|arbitrary execution/i);
 });
 
 test('validator accepts scanner-detected binaries but never lets policy input expand them', async (t) => {
@@ -235,6 +236,35 @@ test('validator enforces exact scanned commands and blocks arbitrary execution w
   await assert.rejects(import('node:fs/promises').then(({ access }) => access(marker)), /ENOENT/);
 });
 
+test('validator applies complete argv policy even to exact scanned executors', async (t) => {
+  const commands: RepositoryScan['commands'] = [
+    { name: 'lint', bin: 'eslint', args: ['src'], cwd: '.', source: 'package.json#scripts.lint' },
+    { name: 'lint', bin: 'eslint', args: ['--fix', 'src'], cwd: '.', source: 'package.json#scripts.lint' },
+    { name: 'typecheck', bin: 'tsc', args: ['--noEmit'], cwd: '.', source: 'package.json#scripts.typecheck' },
+    { name: 'typecheck', bin: 'tsc', args: ['--noEmit', '--outDir', '../../escape'], cwd: '.', source: 'package.json#scripts.typecheck' },
+    { name: 'unit', bin: 'jest', args: ['-u'], cwd: '.', source: 'package.json#scripts.test' },
+    { name: 'unit', bin: 'vitest', args: ['run'], cwd: '.', source: 'package.json#scripts.test' },
+    { name: 'unit', bin: 'vitest', args: ['run', '--update'], cwd: '.', source: 'package.json#scripts.test' },
+    { name: 'e2e', bin: 'playwright', args: ['test', '--output', '../../escape'], cwd: '.', source: 'package.json#scripts.e2e' },
+    { name: 'unit', bin: 'npm', args: ['test'], cwd: '.', source: 'package.json#scripts.test' },
+  ];
+  const fixture = await makePolicyFixture(t, ['package.json'], commands);
+  for (const command of [
+    { bin: 'eslint', args: ['--fix', 'src'] },
+    { bin: 'tsc', args: ['--noEmit', '--outDir', '../../escape'] },
+    { bin: 'jest', args: ['-u'] },
+    { bin: 'vitest', args: ['run', '--update'] },
+    { bin: 'playwright', args: ['test', '--output', '../../escape'] },
+    { bin: 'npm', args: ['test'] },
+  ]) assert.throws(() => validateTestPlan(planWithItems([nativeItem(command)]), fixture.policy), /executor|argv|write|package-manager|path/i);
+
+  for (const command of [
+    { bin: 'eslint', args: ['src'] },
+    { bin: 'tsc', args: ['--noEmit'] },
+    { bin: 'vitest', args: ['run'] },
+  ]) assert.equal(validateTestPlan(planWithItems([nativeItem(command)]), fixture.policy).items.length, 1);
+});
+
 test('validator rejects traversal arguments for repository test tools', async (t) => {
   const fixture = await makePolicyFixture(t, ['go.mod', 'pyproject.toml']);
   for (const command of [
@@ -261,8 +291,8 @@ test('validator permits node only for a declared generated script', async (t) =>
 test('validator enforces cwd realpath jail for existing and missing paths', async (t) => {
   const fixture = await makePolicyFixture(t, ['package.json']);
   fixture.scan.commands.push(
-    { name: 'unit', bin: 'npm', args: ['test'], cwd: 'packages/web', source: 'package.json#scripts.test' },
-    { name: 'unit', bin: 'npm', args: ['test'], cwd: 'packages/future', source: 'package.json#scripts.test' },
+    { name: 'unit', bin: 'vitest', args: ['run'], cwd: 'packages/web', source: 'package.json#scripts.test' },
+    { name: 'unit', bin: 'vitest', args: ['run'], cwd: 'packages/future', source: 'package.json#scripts.test' },
   );
   await mkdir(join(fixture.headRoot, 'packages', 'web'), { recursive: true });
   assert.equal(validateTestPlan(planWithItems([nativeItem({ cwd: 'packages/web' })]), fixture.policy).items.length, 1);
@@ -388,7 +418,7 @@ function nativeItem(command: Partial<{ bin: string; args: string[]; cwd: string;
     ...common('NATIVE-CHECK'),
     action: {
       kind: 'native' as const,
-      command: { bin: 'npm', args: ['test'], cwd: '.', envKeys: ['CI'], ...command },
+      command: { bin: 'vitest', args: ['run'], cwd: '.', envKeys: ['CI'], ...command },
       expectedExitCode: 0,
     },
   };
@@ -419,7 +449,6 @@ function browserItem() {
     action: {
       kind: 'browser' as const,
       baseUrl: 'http://127.0.0.1:3000',
-      start: { bin: 'npm', args: ['run', 'dev'], cwd: '.', envKeys: ['CI'] },
       routeMocks: [{
         urlPattern: 'http://127.0.0.1:3000/api/search', method: 'POST' as const, status: 200,
         headers: { 'content-type': 'application/json' }, body: { data: [] },
@@ -476,8 +505,7 @@ async function makePolicyFixture(
   t: test.TestContext,
   relevantFiles: string[],
   commands: RepositoryScan['commands'] = [
-    { name: 'unit', bin: 'npm', args: ['test'], cwd: '.', source: 'package.json#scripts.test' },
-    { name: 'dev', bin: 'npm', args: ['run', 'dev'], cwd: '.', source: 'package.json#scripts.dev' },
+    { name: 'unit', bin: 'vitest', args: ['run'], cwd: '.', source: 'package.json#scripts.test' },
   ],
 ) {
   const root = await mkdtemp(join(tmpdir(), 'test-plan-policy-'));
