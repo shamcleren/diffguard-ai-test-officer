@@ -38,21 +38,25 @@ export interface ReadBoundedRegularFileOptions {
   fs?: SafeFileSystem;
 }
 
-const nodeFileSystem: SafeFileSystem = {
-  lstat: (path) => lstat(path, { bigint: true }),
-  realpath,
-  async open(path, flags) {
-    const handle = await open(path, flags);
-    return {
-      stat: () => handle.stat({ bigint: true }),
-      async read(buffer, offset, length, position) {
-        const result = await handle.read(buffer, offset, length, position);
-        return { bytesRead: result.bytesRead };
-      },
-      close: () => handle.close(),
-    };
-  },
-};
+export function createNodeFileSystem(): SafeFileSystem {
+  return {
+    lstat: (path) => lstat(path, { bigint: true }),
+    realpath,
+    async open(path, flags) {
+      const handle = await open(path, flags);
+      return {
+        stat: () => handle.stat({ bigint: true }),
+        async read(buffer, offset, length, position) {
+          const result = await handle.read(buffer, offset, length, position);
+          return { bytesRead: result.bytesRead };
+        },
+        close: () => handle.close(),
+      };
+    },
+  };
+}
+
+const nodeFileSystem = createNodeFileSystem();
 
 /**
  * Reads a regular file through one owned descriptor and verifies the path identity

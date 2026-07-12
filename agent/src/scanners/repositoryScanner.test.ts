@@ -336,3 +336,24 @@ test('falls back for unquoted shell comments and expansions while preserving quo
     { name: 'unit', bin: 'vitest', args: ['--grep', '#tag [a] {b} ~'] },
   ]);
 });
+
+test('falls back for append assignments, shell builtins, and reserved words', async (t) => {
+  const fixture = await makeFixture(t);
+  await fixture.write('package.json', JSON.stringify({
+    scripts: {
+      lint: 'echo lint-complete',
+      test: 'test -f package.json',
+      build: 'if',
+      typecheck: 'FLAGS+=--strict tsc --noEmit',
+    },
+  }));
+
+  const scan = await scanRepository({ rootDir: fixture.root, changedPaths: ['package.json'] });
+
+  assert.deepEqual(scan.commands.map(({ name, bin, args }) => ({ name, bin, args })), [
+    { name: 'build', bin: 'npm', args: ['run', 'build'] },
+    { name: 'lint', bin: 'npm', args: ['run', 'lint'] },
+    { name: 'typecheck', bin: 'npm', args: ['run', 'typecheck'] },
+    { name: 'unit', bin: 'npm', args: ['run', 'test'] },
+  ]);
+});

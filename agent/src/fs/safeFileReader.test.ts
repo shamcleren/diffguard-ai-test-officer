@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { constants } from 'node:fs';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
-import { readBoundedRegularFile, type SafeFileSystem, type SafeFileStat } from './safeFileReader.js';
+import { createNodeFileSystem, readBoundedRegularFile, type SafeFileSystem, type SafeFileStat } from './safeFileReader.js';
 
 function regularStat(overrides: Partial<SafeFileStat> = {}): SafeFileStat {
   return {
@@ -82,10 +85,29 @@ test('bounded reader compares inode identities exactly beyond Number.MAX_SAFE_IN
   );
 });
 
-test('Node adapter requests bigint identity stats for path and descriptor checks', async () => {
-  const source = await readFile(new URL('./safeFileReader.ts', import.meta.url), 'utf8');
-  assert.match(source, /lstat\(path,\s*\{\s*bigint:\s*true\s*\}\)/);
-  assert.match(source, /handle\.stat\(\{\s*bigint:\s*true\s*\}\)/);
+test('Node adapter and bounded reader expose bigint identities on a real file', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'safe-file-reader-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'input.txt');
+  await writeFile(path, 'bounded');
+  const fs = createNodeFileSystem();
+
+  const pathStat = await fs.lstat(path);
+  const exactDev: bigint = pathStat.dev;
+  const exactIno: bigint = pathStat.ino;
+  assert.equal(typeof exactDev, 'bigint');
+  assert.equal(typeof exactIno, 'bigint');
+  const handle = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const descriptorStat = await handle.stat();
+    assert.equal(typeof descriptorStat.dev, 'bigint');
+    assert.equal(typeof descriptorStat.ino, 'bigint');
+  } finally {
+    await handle.close();
+  }
+
+  const read = await readBoundedRegularFile({ path, approvedRoot: await realpath(root), maxBytes: 16, fs });
+  assert.deepEqual({ text: read.text, bytesRead: read.bytesRead }, { text: 'bounded', bytesRead: 7 });
 });
 
 function fakeFileSystem(overrides: {

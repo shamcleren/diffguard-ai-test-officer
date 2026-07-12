@@ -75,15 +75,23 @@ export const REPOSITORY_SCAN_LIMITS = Object.freeze({
   pathCharacters: 4_096,
   pathSegments: 64,
 });
-const LEADING_ENV_ASSIGNMENT = /^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=/;
+const LEADING_ENV_ASSIGNMENT = /^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\+)?=/;
+const ENV_ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*(?:\+)?=/;
 const UNSAFE_UNQUOTED_SHELL = new Set(['|', '&', ';', '<', '>', '`', '(', ')', '$', '*', '?', '#', '~', '[', ']', '{', '}', '!', '%', '^']);
 const UNSAFE_SEGMENT = /[\u0000\r\n]/;
 const SHELL_LAUNCHERS = new Set([
-  '.', 'alias', 'bash', 'builtin', 'cd', 'cmd', 'cmd.exe', 'command', 'cross-env',
-  'declare', 'doas', 'env', 'eval', 'exec', 'export', 'fish', 'local', 'nice', 'nohup',
-  'powershell', 'powershell.exe', 'pwsh', 'read', 'readonly', 'return', 'set', 'sh',
-  'shift', 'source', 'sudo', 'time', 'timeout', 'trap', 'typeset', 'ulimit', 'umask',
-  'unalias', 'unset', 'wait', 'zsh',
+  ':', '.', '[', '[[',
+  'alias', 'bg', 'bind', 'break', 'builtin', 'caller', 'cd', 'command', 'compgen',
+  'complete', 'compopt', 'continue', 'declare', 'dirs', 'disown', 'echo', 'enable',
+  'eval', 'exec', 'exit', 'export', 'false', 'fc', 'fg', 'getopts', 'hash', 'help',
+  'history', 'jobs', 'kill', 'let', 'local', 'logout', 'mapfile', 'popd', 'printf',
+  'pushd', 'pwd', 'read', 'readonly', 'return', 'set', 'shift', 'shopt', 'source',
+  'suspend', 'test', 'times', 'trap', 'true', 'type', 'typeset', 'ulimit', 'umask',
+  'unalias', 'unset', 'wait',
+  'if', 'then', 'else', 'elif', 'fi', 'case', 'esac', 'for', 'select', 'while',
+  'until', 'do', 'done', 'in', 'function', 'time', 'coproc',
+  'bash', 'cmd', 'cmd.exe', 'cross-env', 'doas', 'env', 'fish', 'nice', 'nohup',
+  'powershell', 'powershell.exe', 'pwsh', 'sh', 'sudo', 'timeout', 'zsh',
 ]);
 const pomParser = new XMLParser({
   processEntities: false,
@@ -555,7 +563,7 @@ function parseSingleCommand(script: string): Pick<DetectedCommand, 'bin' | 'args
   if (tokenStarted) tokens.push(current);
   const [bin, ...args] = tokens;
   if (!bin || bin.startsWith('-') || bin.includes('/') || bin.includes('\\')) return undefined;
-  if (SHELL_LAUNCHERS.has(bin.toLowerCase()) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(bin)) return undefined;
+  if (SHELL_LAUNCHERS.has(bin.toLowerCase()) || ENV_ASSIGNMENT_WORD.test(bin)) return undefined;
   if ([bin, ...args].some((token) => UNSAFE_SEGMENT.test(token))) return undefined;
   return { bin, args };
 }
