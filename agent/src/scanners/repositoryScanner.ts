@@ -63,7 +63,9 @@ const KNOWN_FILES = [
   'pytest.ini',
 ] as const;
 export const REPOSITORY_SCAN_LIMITS = Object.freeze({
+  rawChangedPaths: 512,
   changedPaths: 128,
+  candidateDirectories: 64,
   manifestCandidates: 512,
   manifestBytes: 256 * 1024,
   aggregateManifestBytes: 512 * 1024,
@@ -89,6 +91,10 @@ interface CandidateFile {
 }
 
 export async function scanRepository(input: ScanRepositoryInput): Promise<RepositoryScan> {
+  if (input.changedPaths.length > REPOSITORY_SCAN_LIMITS.rawChangedPaths) {
+    throw new Error('Repository scan raw changed path limit exceeded.');
+  }
+  for (const path of input.changedPaths) validateRelativeInput(path);
   const rootDir = await realpath(resolve(input.rootDir));
   const gaps: RepositoryScanGap[] = [];
   const allChangedPaths = [...new Set(input.changedPaths)].sort();
@@ -101,27 +107,51 @@ export async function scanRepository(input: ScanRepositoryInput): Promise<Reposi
   }
   const candidateDirectories = new Set<string>(['']);
 
+  let directoryExpansionTruncated = false;
+  changedPathLoop:
   for (const path of changedPaths) {
-    validateRelativeInput(path);
     await assertExistingPrefixInsideRoot(rootDir, path);
+    const ancestors: string[] = [];
     let current = dirname(path);
     while (current !== '.' && current !== '') {
-      candidateDirectories.add(normalizeRelative(current));
+      ancestors.push(normalizeRelative(current));
       const parent = dirname(current);
       if (parent === current) break;
       current = parent;
     }
+    for (const ancestor of ancestors.reverse()) {
+      if (candidateDirectories.has(ancestor)) continue;
+      if (candidateDirectories.size >= REPOSITORY_SCAN_LIMITS.candidateDirectories) {
+        directoryExpansionTruncated = true;
+        break changedPathLoop;
+      }
+      candidateDirectories.add(ancestor);
+    }
+  }
+  if (directoryExpansionTruncated) {
+    gaps.push({
+      code: 'candidate-directories-truncated',
+      detail: `Manifest ancestor expansion is limited to ${REPOSITORY_SCAN_LIMITS.candidateDirectories} sorted deterministic directories.`,
+    });
   }
 
   const candidates: CandidateFile[] = [];
-  const allCandidatePaths = [...candidateDirectories]
-    .flatMap((directory) => KNOWN_FILES.map((name) => directory ? `${directory}/${name}` : name))
-    .sort(compareCandidatePaths);
-  const candidatePaths = allCandidatePaths.slice(0, REPOSITORY_SCAN_LIMITS.manifestCandidates);
-  if (allCandidatePaths.length > candidatePaths.length) {
+  const candidatePaths: string[] = [];
+  let manifestExpansionTruncated = false;
+  candidatePathLoop:
+  for (const directory of [...candidateDirectories].sort(compareCandidateDirectories)) {
+    for (const name of KNOWN_FILES) {
+      if (candidatePaths.length >= REPOSITORY_SCAN_LIMITS.manifestCandidates) {
+        manifestExpansionTruncated = true;
+        break candidatePathLoop;
+      }
+      candidatePaths.push(directory ? `${directory}/${name}` : name);
+    }
+  }
+  if (manifestExpansionTruncated) {
     gaps.push({
       code: 'manifest-candidates-truncated',
-      detail: `Manifest probing is limited to the first ${REPOSITORY_SCAN_LIMITS.manifestCandidates} sorted candidate paths.`,
+      detail: `Manifest probing is limited to ${REPOSITORY_SCAN_LIMITS.manifestCandidates} deterministically ordered candidate paths.`,
     });
   }
   let aggregateManifestBytes = 0;
@@ -207,12 +237,15 @@ export async function scanRepository(input: ScanRepositoryInput): Promise<Reposi
 }
 
 function validateRelativeInput(path: string): void {
-  if (!path || isAbsolute(path) || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')) {
+  if (typeof path !== 'string' || !path || path.length > REPOSITORY_SCAN_LIMITS.pathCharacters) {
+    throw new Error('Repository changed path must be a bounded non-empty string.');
+  }
+  if (isAbsolute(path) || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')) {
     throw new Error('Repository changed path must be a non-empty relative path.');
   }
   if (path.includes('\\')) throw new Error('Repository changed path must use normalized relative path separators.');
   const segments = path.split('/');
-  if (path.length > REPOSITORY_SCAN_LIMITS.pathCharacters || segments.length > REPOSITORY_SCAN_LIMITS.pathSegments) {
+  if (segments.length > REPOSITORY_SCAN_LIMITS.pathSegments) {
     throw new Error('Repository changed path exceeds the bounded path shape.');
   }
   if (segments.some((segment) => segment === '..')) throw new Error('Repository changed path traversal is forbidden.');
@@ -560,7 +593,7 @@ function compareCommands(left: DetectedCommand, right: DetectedCommand): number 
   return left.name.localeCompare(right.name) || left.cwd.localeCompare(right.cwd) || left.source.localeCompare(right.source);
 }
 
-function compareCandidatePaths(left: string, right: string): number {
+function compareCandidateDirectories(left: string, right: string): number {
   return left.split('/').length - right.split('/').length || left.localeCompare(right);
 }
 

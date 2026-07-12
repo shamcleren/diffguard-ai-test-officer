@@ -193,3 +193,40 @@ test('manifest candidate symlinks cannot bypass bounded reads', async (t) => {
     /symbolic link/,
   );
 });
+
+test('rejects raw changed path arrays before unique sorting or path disclosure', async (t) => {
+  const fixture = await makeFixture(t);
+  const rawPaths = Array.from(
+    { length: REPOSITORY_SCAN_LIMITS.rawChangedPaths + 1 },
+    (_, index) => `secret-${index}/file.ts`,
+  );
+
+  await assert.rejects(
+    scanRepository({ rootDir: fixture.root, changedPaths: rawPaths }),
+    (error: unknown) => error instanceof Error
+      && error.message === 'Repository scan raw changed path limit exceeded.'
+      && !error.message.includes('secret-'),
+  );
+});
+
+test('bounds deep ancestor and manifest candidate expansion deterministically', async (t) => {
+  const fixture = await makeFixture(t);
+  await fixture.write('package.json', JSON.stringify({ name: 'root-package', scripts: { build: 'vite build' } }));
+  const deepPaths = Array.from({ length: REPOSITORY_SCAN_LIMITS.changedPaths }, (_, index) => {
+    const segments = [
+      `component-${String(index).padStart(3, '0')}`,
+      ...Array.from({ length: REPOSITORY_SCAN_LIMITS.pathSegments - 2 }, (__, depth) => `level-${String(depth).padStart(2, '0')}`),
+      'file.ts',
+    ];
+    return segments.join('/');
+  });
+
+  const first = await scanRepository({ rootDir: fixture.root, changedPaths: deepPaths });
+  const second = await scanRepository({ rootDir: fixture.root, changedPaths: [...deepPaths].reverse() });
+
+  assert.deepEqual(first, second);
+  assert.ok(first.gaps.some((gap) => gap.code === 'candidate-directories-truncated'));
+  assert.ok(first.gaps.some((gap) => gap.code === 'manifest-candidates-truncated'));
+  assert.ok(first.relevantFiles.includes('package.json'));
+  assert.ok(first.components.some((component) => component.id === 'root-package'));
+});
