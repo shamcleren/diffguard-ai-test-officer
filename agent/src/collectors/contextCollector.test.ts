@@ -2,6 +2,50 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { collectContext } from './contextCollector.js';
 
+test('collectContext preserves GitHub pull number and exact checkout metadata', async () => {
+  const context = await collectContext({
+    prUrl: 'https://github.com/org/repo/pull/42',
+    contractPath: 'ai-test.yaml',
+    mode: 'execute',
+    browserMock: 'deny',
+    outDir: 'reports',
+  }, {
+    collectGitHubPullRequest: async () => ({
+      owner: 'org',
+      repo: 'repo',
+      number: 42,
+      url: 'https://github.com/org/repo/pull/42',
+      title: 'Change',
+      requirementText: '# Change',
+      diffText: 'diff --git a/a.ts b/a.ts\n',
+      baseRef: 'main',
+      baseSha: 'base-sha',
+      headRef: 'feature',
+      headSha: 'head-sha',
+      validationCommands: [],
+    }),
+  });
+
+  assert.equal(context.source?.prNumber, 42);
+  assert.equal(context.source?.baseRef, 'main');
+  assert.equal(context.source?.baseSha, 'base-sha');
+  assert.equal(context.source?.headRef, 'feature');
+  assert.equal(context.source?.headSha, 'head-sha');
+});
+
+test('collectContext records the local repository root', async () => {
+  const context = await collectContext({
+    diffPath: import.meta.filename,
+    repoRoot: '/explicit/repo',
+    contractPath: 'ai-test.yaml',
+    mode: 'execute',
+    browserMock: 'deny',
+    outDir: 'reports',
+  });
+
+  assert.equal(context.source?.repoRoot, '/explicit/repo');
+});
+
 test('collectContext preserves GitLab merge request checkout metadata', async () => {
   const context = await collectContext({
     prUrl: 'https://git.woa.com/bkdevtool/bk-aidev/-/merge_requests/505',

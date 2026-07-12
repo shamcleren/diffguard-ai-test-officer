@@ -52,6 +52,7 @@ test('collectGitHubPullRequest accepts a concrete pull request URL', async () =>
   assert.equal(result.diffText, 'diff --git a/a.go b/a.go\n');
   assert.equal(result.baseRef, 'master');
   assert.equal(result.baseSha, 'base-sha');
+  assert.equal(result.headRef, 'fix-query');
   assert.equal(result.headSha, 'head-sha');
   assert.deepEqual(result.validationCommands, [
     'git diff --check',
@@ -103,6 +104,7 @@ test('collectGitHubPullRequest falls back to gh pr view for rate-limited pull de
       ].join('\n'),
       baseRefName: 'master',
       baseRefOid: 'base-sha',
+      headRefName: 'fix-system-base',
       headRefOid: 'head-sha',
     }),
   });
@@ -110,6 +112,7 @@ test('collectGitHubPullRequest falls back to gh pr view for rate-limited pull de
   assert.equal(result.title, 'fix: 补齐 system_base 主机目标云区域维度 --story=135843866');
   assert.equal(result.baseRef, 'master');
   assert.equal(result.baseSha, 'base-sha');
+  assert.equal(result.headRef, 'fix-system-base');
   assert.equal(result.headSha, 'head-sha');
   assert.deepEqual(result.validationCommands, [
     'git diff --check',

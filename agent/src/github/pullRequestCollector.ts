@@ -11,6 +11,7 @@ export interface GitHubPullRequestContext {
   diffText: string;
   baseRef?: string;
   baseSha?: string;
+  headRef?: string;
   headSha?: string;
   validationCommands: string[];
 }
@@ -43,6 +44,7 @@ interface GitHubCliPullRequestSummary {
   body?: string | null;
   baseRefName?: string;
   baseRefOid?: string;
+  headRefName?: string;
   headRefOid?: string;
 }
 
@@ -82,6 +84,7 @@ export async function collectGitHubPullRequest(
     diffText,
     baseRef: details.base?.ref,
     baseSha: details.base?.sha,
+    headRef: details.head?.ref,
     headSha: details.head?.sha,
     validationCommands,
   };
@@ -101,6 +104,7 @@ async function fetchPullDetailsWithGh(
       sha: details.baseRefOid,
     },
     head: {
+      ref: details.headRefName,
       sha: details.headRefOid,
     },
   };
@@ -227,7 +231,7 @@ function ghPrViewJson(url: string): Promise<GitHubCliPullRequestSummary> {
       'view',
       url,
       '--json',
-      'title,body,baseRefName,baseRefOid,headRefOid,number',
+      'title,body,baseRefName,baseRefOid,headRefName,headRefOid,number',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';

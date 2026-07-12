@@ -13,6 +13,8 @@ export interface CollectedContext {
     url?: string;
     title?: string;
     cloneUrl?: string;
+    repoRoot?: string;
+    prNumber?: number;
     baseRef?: string;
     baseSha?: string;
     headRef?: string;
@@ -48,7 +50,7 @@ export async function collectContext(input: WorkflowInput, options: ContextColle
     requirementText,
     changedPaths,
     rawInput: input,
-    source: prContext ? toSource(prContext) : { type: 'file' },
+    source: prContext ? toSource(prContext) : { type: 'file', repoRoot: input.repoRoot ?? process.cwd() },
   };
 }
 
@@ -78,8 +80,10 @@ function toSource(prContext: PullRequestContext): NonNullable<CollectedContext['
     url: prContext.url,
     title: prContext.title,
     cloneUrl: `https://github.com/${prContext.owner}/${prContext.repo}.git`,
+    prNumber: prContext.number,
     baseRef: prContext.baseRef,
     baseSha: prContext.baseSha,
+    headRef: prContext.headRef,
     headSha: prContext.headSha,
     validationCommands: prContext.validationCommands,
   };

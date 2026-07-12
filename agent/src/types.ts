@@ -10,6 +10,7 @@ export type VerificationGapSeverity = 'blocking' | 'warning';
 export interface WorkflowInput {
   diffPath?: string;
   prUrl?: string;
+  repoRoot?: string;
   requirementPath?: string;
   contractPath: string;
   mode: 'dry-run' | 'execute' | string;
