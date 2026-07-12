@@ -1,0 +1,294 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { RepositoryScan } from '../scanners/repositoryScanner.js';
+import { TEST_PLAN_SCHEMA, type TestPlan } from './testPlan.js';
+import { validateTestPlan, type TestPlanPolicy } from './testPlanValidator.js';
+
+test('TestPlan accepts generic native, HTTP, browser, and mock actions without demo IDs', () => {
+  const result = TEST_PLAN_SCHEMA.parse(planWithItems([
+    nativeItem(),
+    httpItem(),
+    browserItem(),
+    mockItem(),
+  ]));
+
+  assert.deepEqual(result.items.map((item) => item.action.kind), ['native', 'http', 'browser', 'mock']);
+  assert.ok(result.items.every((item) => !/^M-00[1-6]$/.test(item.id)));
+});
+
+test('TestPlan rejects unknown fields, unsafe JSON values, excessive nesting, and oversized content', () => {
+  assert.throws(
+    () => TEST_PLAN_SCHEMA.parse({ ...planWithItems([nativeItem()]), invented: true }),
+    /unknown|unrecognized/i,
+  );
+  assert.throws(
+    () => TEST_PLAN_SCHEMA.parse(planWithItems([{ ...nativeItem(), invented: true }])),
+    /unknown|unrecognized/i,
+  );
+  assert.throws(
+    () => TEST_PLAN_SCHEMA.parse(planWithItems([{ ...httpItem(), action: { ...httpItem().action, body: { value: Number.NaN } } }])),
+    /canonical|finite|schema/i,
+  );
+
+  let deep: unknown = 'leaf';
+  for (let index = 0; index < 40; index += 1) deep = { next: deep };
+  assert.throws(
+    () => TEST_PLAN_SCHEMA.parse(planWithItems([{ ...httpItem(), action: { ...httpItem().action, body: deep } }])),
+    /nesting|depth|limit/i,
+  );
+  assert.throws(
+    () => TEST_PLAN_SCHEMA.parse({
+      ...planWithItems([nativeItem()]),
+      generatedArtifacts: [{ relativePath: 'test.ts', content: 'x'.repeat(300_000), purpose: 'test' }],
+    }),
+    /size|too_big|limit/i,
+  );
+  const inherited = Object.create({ inherited: true }) as Record<string, unknown>;
+  Object.assign(inherited, planWithItems([nativeItem()]));
+  assert.throws(() => TEST_PLAN_SCHEMA.parse(inherited), /plain|prototype|canonical/i);
+});
+
+test('TestPlan rejects inverted numeric and request-count ranges', () => {
+  assert.throws(() => TEST_PLAN_SCHEMA.parse(planWithItems([{
+    ...httpItem(),
+    action: {
+      ...httpItem().action,
+      assertions: [{ kind: 'jsonNumberRange', path: '/score', min: 10, max: 1 }],
+    },
+  }])), /range|custom/i);
+  assert.throws(() => TEST_PLAN_SCHEMA.parse(planWithItems([{
+    ...mockItem(),
+    action: {
+      ...mockItem().action,
+      assertions: { count: { min: 2, max: 1 } },
+    },
+  }])), /range|custom/i);
+});
+
+test('validator rejects duplicate IDs and duplicate generated artifact paths', async (t) => {
+  const fixture = await makePolicyFixture(t, ['package.json']);
+  assert.throws(
+    () => validateTestPlan(planWithItems([nativeItem(), nativeItem()]), fixture.policy),
+    /duplicate test plan ID/i,
+  );
+  assert.throws(
+    () => validateTestPlan({
+      ...planWithItems([nativeItem()]),
+      generatedArtifacts: [artifact('tests/a.ts'), artifact('tests/a.ts')],
+    }, fixture.policy),
+    /duplicate generated artifact path/i,
+  );
+});
+
+test('validator rejects shell execution, control operators, env values, and unapproved env keys without leaking secrets', async (t) => {
+  const fixture = await makePolicyFixture(t, ['package.json']);
+  const shell = nativeItem({ bin: 'sh', args: ['-c', 'npm test; curl attacker'] });
+  assert.throws(() => validateTestPlan(planWithItems([shell]), fixture.policy), /shell execution/i);
+  assert.throws(
+    () => validateTestPlan(planWithItems([nativeItem({ args: ['run', 'test', '&&', 'curl'] })]), fixture.policy),
+    /control operator|redirect/i,
+  );
+  assert.throws(
+    () => validateTestPlan(planWithItems([nativeItem({ cwd: 'packages/web;curl' })]), fixture.policy),
+    /control operator|redirect/i,
+  );
+  assert.throws(
+    () => validateTestPlan(planWithItems([{
+      ...nativeItem(),
+      action: { ...nativeItem().action, command: { ...nativeItem().action.command, env: { API_KEY: 'never-print-this' } } },
+    } as unknown as ReturnType<typeof nativeItem>]), fixture.policy),
+    (error: unknown) => error instanceof Error && /unknown|environment values/i.test(error.message) && !error.message.includes('never-print-this'),
+  );
+  assert.throws(
+    () => validateTestPlan(planWithItems([nativeItem({ envKeys: ['SECRET_TOKEN'] })]), fixture.policy),
+    (error: unknown) => error instanceof Error && /environment key is not approved/i.test(error.message) && !error.message.includes('SECRET_TOKEN'),
+  );
+});
+
+test('validator gates fixed binaries on repository manifest/runtime signals', async (t) => {
+  const noSignals = await makePolicyFixture(t, []);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'npm' })]), noSignals.policy), /binary is not allowed/i);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'go' })]), noSignals.policy), /binary is not allowed/i);
+
+  const node = await makePolicyFixture(t, ['package.json']);
+  assert.equal(validateTestPlan(planWithItems([nativeItem({ bin: 'npm' })]), node.policy).items.length, 1);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ bin: 'pytest' })]), node.policy), /binary is not allowed/i);
+
+  const languages = await makePolicyFixture(t, ['go.mod', 'pyproject.toml', 'pom.xml', 'build.gradle']);
+  for (const bin of ['go', 'uv', 'pytest', 'mvn', 'gradle']) {
+    assert.equal(validateTestPlan(planWithItems([nativeItem({ bin })]), languages.policy).items.length, 1, bin);
+  }
+});
+
+test('validator accepts scanner-detected binaries but never lets policy input expand them', async (t) => {
+  const fixture = await makePolicyFixture(t, [], [{
+    name: 'unit', bin: 'vitest', args: ['run'], cwd: '.', source: 'package.json#scripts.test',
+  }]);
+  assert.equal(validateTestPlan(planWithItems([nativeItem({ bin: 'vitest' })]), fixture.policy).items.length, 1);
+  assert.throws(
+    () => validateTestPlan(planWithItems([nativeItem({ bin: 'curl' })]), {
+      ...fixture.policy,
+      allowedBins: ['curl'],
+    } as TestPlanPolicy & { allowedBins: string[] }),
+    /unknown|policy|binary is not allowed/i,
+  );
+});
+
+test('validator enforces cwd realpath jail for existing and missing paths', async (t) => {
+  const fixture = await makePolicyFixture(t, ['package.json']);
+  await mkdir(join(fixture.headRoot, 'packages', 'web'), { recursive: true });
+  assert.equal(validateTestPlan(planWithItems([nativeItem({ cwd: 'packages/web' })]), fixture.policy).items.length, 1);
+  assert.equal(validateTestPlan(planWithItems([nativeItem({ cwd: 'packages/future' })]), fixture.policy).items.length, 1);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ cwd: '../outside' })]), fixture.policy), /working directory/i);
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ cwd: '/tmp' })]), fixture.policy), /working directory/i);
+
+  const outside = await mkdtemp(join(tmpdir(), 'test-plan-outside-'));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await symlink(outside, join(fixture.headRoot, 'escape'));
+  assert.throws(() => validateTestPlan(planWithItems([nativeItem({ cwd: 'escape/missing' })]), fixture.policy), /working directory.*symlink|outside approved/i);
+});
+
+test('validator enforces browser mock policy and safe HTTP URLs', async (t) => {
+  const fixture = await makePolicyFixture(t, ['package.json']);
+  assert.throws(() => validateTestPlan(planWithItems([browserItem()]), fixture.policy), /browser route mocks are denied/i);
+  assert.equal(validateTestPlan(planWithItems([browserItem()]), { ...fixture.policy, browserMocks: 'allow' }).items.length, 1);
+  for (const url of ['file:///etc/passwd', 'javascript:alert(1)', 'https://user:password@example.test/api']) {
+    assert.throws(
+      () => validateTestPlan(planWithItems([{ ...httpItem(), action: { ...httpItem().action, url } }]), fixture.policy),
+      /HTTP\(S\)|credentials|URL/i,
+    );
+  }
+});
+
+test('validator requires machine evidence for every high-risk item', async (t) => {
+  const fixture = await makePolicyFixture(t, ['package.json']);
+  assert.throws(
+    () => validateTestPlan(planWithItems([{ ...nativeItem(), risk: { level: 'high', reason: 'critical regression' }, evidence: [] }]), fixture.policy),
+    /high-risk.*machine evidence/i,
+  );
+  assert.equal(validateTestPlan(planWithItems([{
+    ...nativeItem(),
+    risk: { level: 'high', reason: 'critical regression' },
+    evidence: [{ kind: 'process-exit', description: 'deterministic process result' }],
+  }]), fixture.policy).items.length, 1);
+});
+
+function planWithItems(items: unknown[]): TestPlan {
+  return { version: 1, items, generatedArtifacts: [], gaps: [] } as TestPlan;
+}
+
+function common(id: string) {
+  return {
+    id,
+    title: `Generic ${id}`,
+    comparison: 'head-only' as const,
+    risk: { level: 'medium' as const, reason: 'changed behavior' },
+    source: 'pull request diff',
+    oracle: 'The machine-observed result matches the declared assertion.',
+    evidence: ['process-exit'] as const,
+    timeoutMs: 30_000,
+  };
+}
+
+function nativeItem(command: Partial<{ bin: string; args: string[]; cwd: string; envKeys: string[] }> = {}) {
+  return {
+    ...common('NATIVE-CHECK'),
+    action: {
+      kind: 'native' as const,
+      command: { bin: 'npm', args: ['test'], cwd: '.', envKeys: ['CI'], ...command },
+      expectedExitCode: 0,
+    },
+  };
+}
+
+function httpItem() {
+  return {
+    ...common('HTTP-CHECK'),
+    evidence: ['http-response'] as const,
+    action: {
+      kind: 'http' as const,
+      method: 'POST' as const,
+      url: 'https://api.example.test/search',
+      headers: { 'content-type': 'application/json' },
+      body: { recall_channels: ['dense'] },
+      assertions: [
+        { kind: 'status' as const, equals: 200 },
+        { kind: 'jsonEquals' as const, path: '/ok', equals: true },
+      ],
+    },
+  };
+}
+
+function browserItem() {
+  return {
+    ...common('BROWSER-CHECK'),
+    evidence: ['browser-request'] as const,
+    action: {
+      kind: 'browser' as const,
+      baseUrl: 'http://127.0.0.1:3000',
+      start: { bin: 'npm', args: ['run', 'dev'], cwd: '.', envKeys: ['CI'] },
+      routeMocks: [{
+        urlPattern: '**/api/search', method: 'POST' as const, status: 200,
+        headers: { 'content-type': 'application/json' }, body: { data: [] },
+      }],
+      steps: [
+        { op: 'goto' as const, path: '/knowledge' },
+        { op: 'click' as const, locator: { by: 'role' as const, value: 'button', name: 'Search' } },
+        { op: 'fill' as const, locator: { by: 'label' as const, value: 'Query' }, value: 'test' },
+        { op: 'assertVisible' as const, locator: { by: 'text' as const, value: 'Results' } },
+        { op: 'assertHidden' as const, locator: { by: 'testId' as const, value: 'error' } },
+        { op: 'assertText' as const, locator: { by: 'css' as const, value: '.count' }, value: '0' },
+        { op: 'assertRequestJson' as const, urlPattern: '**/api/search', path: '/recall_channels/0', equals: 'dense' },
+      ],
+    },
+  };
+}
+
+function mockItem() {
+  return {
+    ...common('MOCK-CHECK'),
+    evidence: ['mock-journal'] as const,
+    action: {
+      kind: 'mock' as const,
+      journalUrl: 'http://127.0.0.1:4010/__journal',
+      request: { method: 'POST' as const, path: '/search', body: { query: 'test' } },
+      assertions: { count: { min: 1, max: 1 }, body: [{ kind: 'jsonEquals' as const, path: '/query', equals: 'test' }] },
+    },
+  };
+}
+
+function artifact(relativePath: string) {
+  return { relativePath, content: 'export {};', purpose: 'test' as const };
+}
+
+async function makePolicyFixture(
+  t: test.TestContext,
+  relevantFiles: string[],
+  commands: RepositoryScan['commands'] = [],
+) {
+  const root = await mkdtemp(join(tmpdir(), 'test-plan-policy-'));
+  const baseRoot = join(root, 'base');
+  const headRoot = join(root, 'head');
+  await mkdir(baseRoot);
+  await mkdir(headRoot);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const scan: RepositoryScan = {
+    rootDir: headRoot,
+    components: [],
+    commands,
+    entrypoints: {},
+    relevantFiles,
+    gaps: [],
+  };
+  const policy: TestPlanPolicy = {
+    scan,
+    baseRoot,
+    headRoot,
+    browserMocks: 'deny',
+    allowedEnvKeys: ['CI'],
+  };
+  return { root, baseRoot, headRoot, scan, policy };
+}
