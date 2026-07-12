@@ -15,7 +15,7 @@ test('remote preparation clones once and creates detached base/head worktrees wi
   const run: CommandRunner = async (spec) => {
     calls.push(spec);
     if (spec.args[0] === 'worktree' && spec.args[1] === 'add') await mkdir(spec.args[3] as string, { recursive: true });
-    return { exitCode: 0, stdout: spec.args[0] === 'rev-parse' ? `${spec.cwd.endsWith('/base') ? 'base' : 'head'}-resolved\n` : '', stderr: '', durationMs: 1 };
+    return { exitCode: 0, stdout: spec.args[0] === 'rev-parse' ? `${spec.cwd.endsWith('/base') ? 'base' : 'head'}-sha\n` : '', stderr: '', durationMs: 1 };
   };
   const manager = new WorkspaceManager({
     run,
@@ -35,8 +35,8 @@ test('remote preparation clones once and creates detached base/head worktrees wi
   assert(calls.some((call) => call.args[0] === 'worktree' && call.args.includes(handle.baseDir as string) && call.args.includes('base-sha')));
   assert(calls.some((call) => call.args[0] === 'fetch' && call.args.includes('refs/pull/42/head:refs/diffguard/head')));
   assert(calls.some((call) => call.args[0] === 'worktree' && call.args.includes(handle.headDir) && call.args.includes('head-sha')));
-  assert.equal(handle.baseRevision, 'base-resolved');
-  assert.equal(handle.headRevision, 'head-resolved');
+  assert.equal(handle.baseRevision, 'base-sha');
+  assert.equal(handle.headRevision, 'head-sha');
   assert.equal(handle.generatedDir, join(handle.headDir, '.diffguard', 'generated', 'run-1'));
   assert.equal(handle.baseGeneratedDir, join(handle.baseDir as string, '.diffguard', 'generated', 'run-1'));
   assert.equal(handle.resolveGenerated('base.json', 'base'), join(handle.baseGeneratedDir as string, 'base.json'));
@@ -141,40 +141,164 @@ test('declared revision failures are reported with their preparation stage', asy
   }
 });
 
+test('GitLab fork merge request fetches advertised refs and checks out exact SHAs', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-gitlab-'));
+  const calls: CommandSpec[] = [];
+  const manager = new WorkspaceManager({
+    makeTempDir: async () => root,
+    run: async (spec) => {
+      calls.push(spec);
+      if (spec.args[0] === 'worktree' && spec.args[1] === 'add') await mkdir(spec.args[3] as string, { recursive: true });
+      const revision = spec.cwd.endsWith('/base') ? 'base-sha' : 'head-sha';
+      return { exitCode: 0, stdout: spec.args[0] === 'rev-parse' ? `${revision}\n` : '', stderr: '', durationMs: 1 };
+    },
+  });
+  const handle = await manager.prepare(gitLabContext(), 'gitlab');
+  const fetches = calls.filter((call) => call.args[0] === 'fetch').map((call) => call.args);
+
+  assert.deepEqual(fetches, [
+    ['fetch', 'origin', 'main'],
+    ['fetch', 'origin', 'refs/merge-requests/505/head:refs/diffguard/head'],
+  ]);
+  assert(calls.some((call) => call.args[0] === 'worktree' && call.args.includes(handle.baseDir as string) && call.args.includes('base-sha')));
+  assert(calls.some((call) => call.args[0] === 'worktree' && call.args.includes(handle.headDir) && call.args.includes('head-sha')));
+  await handle.cleanup();
+});
+
+test('GitLab merge request ref failure falls back to the advertised head branch', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-gitlab-fallback-'));
+  const calls: CommandSpec[] = [];
+  const manager = new WorkspaceManager({
+    makeTempDir: async () => root,
+    run: async (spec) => {
+      calls.push(spec);
+      if (spec.args[0] === 'worktree' && spec.args[1] === 'add') await mkdir(spec.args[3] as string, { recursive: true });
+      const mergeRequestFetch = spec.args.includes('refs/merge-requests/505/head:refs/diffguard/head');
+      return {
+        exitCode: mergeRequestFetch ? 128 : 0,
+        stdout: spec.args[0] === 'rev-parse' ? 'head-sha\n' : '',
+        stderr: mergeRequestFetch ? 'MR ref unavailable' : '',
+        durationMs: 1,
+      };
+    },
+  });
+  const context = gitLabContext({ baseRef: undefined, baseSha: undefined });
+  const handle = await manager.prepare(context, 'fallback');
+  const fetches = calls.filter((call) => call.args[0] === 'fetch').map((call) => call.args);
+
+  assert.deepEqual(fetches, [
+    ['fetch', 'origin', 'refs/merge-requests/505/head:refs/diffguard/head'],
+    ['fetch', 'origin', 'fork/story'],
+  ]);
+  assert(calls.some((call) => call.args[0] === 'worktree' && call.args.includes('head-sha')));
+  await handle.cleanup();
+});
+
+test('GitLab merge request falls back to head SHA only after MR and branch refs fail', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-gitlab-sha-'));
+  const calls: CommandSpec[] = [];
+  const manager = new WorkspaceManager({
+    makeTempDir: async () => root,
+    run: async (spec) => {
+      calls.push(spec);
+      if (spec.args[0] === 'worktree' && spec.args[1] === 'add') await mkdir(spec.args[3] as string, { recursive: true });
+      const failingFetch = spec.args[0] === 'fetch' && !spec.args.includes('head-sha');
+      return {
+        exitCode: failingFetch ? 128 : 0,
+        stdout: spec.args[0] === 'rev-parse' ? 'head-sha\n' : '',
+        stderr: failingFetch ? 'ref unavailable' : '',
+        durationMs: 1,
+      };
+    },
+  });
+  const handle = await manager.prepare(gitLabContext({ baseRef: undefined, baseSha: undefined }), 'sha-fallback');
+  const fetchTargets = calls.filter((call) => call.args[0] === 'fetch').map((call) => call.args[2]);
+
+  assert.deepEqual(fetchTargets, [
+    'refs/merge-requests/505/head:refs/diffguard/head',
+    'fork/story',
+    'head-sha',
+  ]);
+  await handle.cleanup();
+});
+
+test('rejects base or head checkout when rev-parse does not match the declared SHA', async () => {
+  for (const mismatchedStage of ['base', 'head'] as const) {
+    const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-sha-check-'));
+    const manager = new WorkspaceManager({
+      makeTempDir: async () => root,
+      run: async (spec) => {
+        if (spec.args[0] === 'worktree' && spec.args[1] === 'add') await mkdir(spec.args[3] as string, { recursive: true });
+        const stage = spec.cwd.endsWith('/base') ? 'base' : 'head';
+        const revision = stage === mismatchedStage ? 'wrong-sha' : `${stage}-sha`;
+        return { exitCode: 0, stdout: spec.args[0] === 'rev-parse' ? `${revision}\n` : '', stderr: '', durationMs: 1 };
+      },
+    });
+
+    await assert.rejects(manager.prepare(gitLabContext(), `mismatch-${mismatchedStage}`), new RegExp(`environment.*${mismatchedStage}.*match`, 'i'));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('redacts secret-bearing fetch failures from workspace errors', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-redaction-'));
+  const secret = 'oauth-super-secret';
+  const manager = new WorkspaceManager({
+    makeTempDir: async () => root,
+    run: async (spec) => ({
+      exitCode: spec.args[0] === 'fetch' ? 128 : 0,
+      stdout: '',
+      stderr: spec.args[0] === 'fetch' ? `Authorization: Bearer ${secret}` : '',
+      durationMs: 1,
+    }),
+  });
+  const failure = await manager.prepare(gitLabContext({ baseRef: undefined, baseSha: undefined }), 'redaction')
+    .then(() => undefined, (error: unknown) => error);
+
+  assert(failure instanceof Error);
+  assert.match(failure.message, /environment.*head/i);
+  assert.doesNotMatch(failure.message, new RegExp(secret));
+  await rm(root, { recursive: true, force: true });
+});
+
 test('a remote source without a base revision still provides a head workspace', async () => {
   const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-no-base-'));
   const manager = new WorkspaceManager({
     makeTempDir: async () => root,
     run: async (spec) => {
       if (spec.args[0] === 'worktree' && spec.args[1] === 'add') await mkdir(spec.args[3] as string, { recursive: true });
-      return { exitCode: 0, stdout: spec.args[0] === 'rev-parse' ? 'head-resolved\n' : '', stderr: '', durationMs: 1 };
+      return { exitCode: 0, stdout: spec.args[0] === 'rev-parse' ? 'head-sha\n' : '', stderr: '', durationMs: 1 };
     },
   });
   const handle = await manager.prepare(remoteContext({ baseSha: undefined, baseRef: undefined }), 'no-base');
 
   assert.equal(handle.baseDir, undefined);
   assert.equal(handle.baseRevision, undefined);
-  assert.equal(handle.headRevision, 'head-resolved');
+  assert.equal(handle.headRevision, 'head-sha');
   await handle.cleanup();
 });
 
 test('cleanup surfaces removal failures and stays idempotent', async () => {
   const root = await mkdtemp(join(tmpdir(), 'diffguard-workspace-cleanup-'));
+  const secret = 'cleanup-oauth-secret';
   let removalAttempts = 0;
   const manager = new WorkspaceManager({
     makeTempDir: async () => root,
     removeDir: async () => {
       removalAttempts += 1;
-      throw new Error('remove denied');
+      throw new Error(`remove denied: ${secret}`);
     },
     run: async (spec) => {
       if (spec.args[0] === 'worktree' && spec.args[1] === 'add') await mkdir(spec.args[3] as string, { recursive: true });
-      return { exitCode: 0, stdout: '', stderr: '', durationMs: 1 };
+      const cleanupFailure = spec.args[0] === 'worktree' && spec.args[1] === 'remove';
+      return { exitCode: cleanupFailure ? 128 : 0, stdout: '', stderr: cleanupFailure ? secret : '', durationMs: 1 };
     },
   });
   const handle = await manager.prepare(remoteContext(), 'cleanup');
 
-  await assert.rejects(handle.cleanup(), /cleanup failed/i);
+  const failure = await handle.cleanup().then(() => undefined, (error: unknown) => error);
+  assert(failure instanceof AggregateError);
+  assert.doesNotMatch(failure.errors.map(String).join('\n'), new RegExp(secret));
   await assert.rejects(handle.cleanup(), /cleanup failed/i);
   assert.equal(removalAttempts, 1);
   await rm(root, { recursive: true, force: true });
@@ -229,6 +353,25 @@ function remoteContext(overrides: Partial<NonNullable<CollectedContext['source']
       headSha: 'head-sha',
       ...overrides,
     },
+  };
+}
+
+function gitLabContext(overrides: Partial<NonNullable<CollectedContext['source']>> = {}): CollectedContext {
+  const source = {
+    type: 'gitlab-mr' as const,
+    cloneUrl: 'https://gitlab.example.test/org/repo.git',
+    mrNumber: 505,
+    baseRef: 'main',
+    baseSha: 'base-sha',
+    headRef: 'fork/story',
+    headSha: 'head-sha',
+    ...overrides,
+  } as NonNullable<CollectedContext['source']> & { mrNumber: number };
+  return {
+    diffText: '',
+    changedPaths: [],
+    rawInput: { prUrl: 'https://gitlab.example.test/org/repo/-/merge_requests/505', contractPath: 'ai-test.yaml', mode: 'execute', browserMock: 'deny', outDir: 'reports' },
+    source,
   };
 }
 

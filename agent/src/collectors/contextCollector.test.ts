@@ -72,6 +72,7 @@ test('collectContext preserves GitLab merge request checkout metadata', async ()
   });
 
   assert.equal(context.source?.type, 'gitlab-mr');
+  assert.equal(context.source?.mrNumber, 505);
   assert.equal(context.source?.cloneUrl, 'https://git.woa.com/bkdevtool/bk-aidev.git');
   assert.equal(context.source?.baseRef, '2.2.2');
   assert.equal(context.source?.headRef, 'dev/story');

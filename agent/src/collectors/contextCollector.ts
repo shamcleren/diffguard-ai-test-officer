@@ -15,6 +15,7 @@ export interface CollectedContext {
     cloneUrl?: string;
     repoRoot?: string;
     prNumber?: number;
+    mrNumber?: number;
     baseRef?: string;
     baseSha?: string;
     headRef?: string;
@@ -67,6 +68,7 @@ function toSource(prContext: PullRequestContext): NonNullable<CollectedContext['
       url: prContext.url,
       title: prContext.title,
       cloneUrl: prContext.cloneUrl,
+      mrNumber: prContext.iid,
       baseRef: prContext.baseRef,
       baseSha: prContext.baseSha,
       headRef: prContext.headRef,

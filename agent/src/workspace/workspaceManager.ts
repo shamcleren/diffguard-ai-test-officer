@@ -106,29 +106,20 @@ export class WorkspaceManager {
 
       let baseRevision: string | undefined;
       let baseGeneratedDir: string | undefined;
-      const declaredBase = source.baseSha ?? source.baseRef;
+      const declaredBase = source.baseRef ?? source.baseSha;
       if (declaredBase) {
-        const target = await fetchRevision(run, repoDir, declaredBase, Boolean(source.baseSha), 'base');
+        await runChecked(run, { bin: 'git', args: ['fetch', 'origin', declaredBase], cwd: repoDir }, 'base');
+        const target = source.baseSha ?? 'FETCH_HEAD';
         await runChecked(run, { bin: 'git', args: ['worktree', 'add', '--detach', baseDir, target], cwd: repoDir }, 'base');
         baseAdded = true;
-        baseRevision = await resolveHeadRevision(run, baseDir, source.baseSha ?? declaredBase, 'base');
+        baseRevision = await resolveHeadRevision(run, baseDir, target, 'base', source.baseSha);
         baseGeneratedDir = await createGeneratedDirectory(baseDir, testRunId);
       }
 
-      let headTarget: string;
-      if (source.type === 'github-pr' && source.prNumber) {
-        const pullRef = `refs/pull/${source.prNumber}/head:refs/diffguard/head`;
-        await runChecked(run, { bin: 'git', args: ['fetch', 'origin', pullRef], cwd: repoDir }, 'head');
-        headTarget = source.headSha ?? 'refs/diffguard/head';
-      } else if (source.headSha ?? source.headRef) {
-        const declaredHead = (source.headSha ?? source.headRef) as string;
-        headTarget = await fetchRevision(run, repoDir, declaredHead, Boolean(source.headSha), 'head');
-      } else {
-        headTarget = 'origin/HEAD';
-      }
+      const headTarget = await resolveHeadTarget(run, repoDir, source);
       await runChecked(run, { bin: 'git', args: ['worktree', 'add', '--detach', headDir, headTarget], cwd: repoDir }, 'head');
       headAdded = true;
-      const headRevision = await resolveHeadRevision(run, headDir, source.headSha ?? source.headRef ?? headTarget, 'head');
+      const headRevision = await resolveHeadRevision(run, headDir, headTarget, 'head', source.headSha);
       const generatedDir = await createGeneratedDirectory(headDir, testRunId);
 
       return {
@@ -170,30 +161,67 @@ export class WorkspaceManager {
     for (const worktree of [worktrees.headDir, worktrees.baseDir]) {
       if (!worktree) continue;
       try {
-        const result = await run({ bin: 'git', args: ['worktree', 'remove', '--force', worktree], cwd: repoDir });
-        if (result.exitCode !== 0) failures.push(new Error(`git worktree remove failed: ${result.stderr}`));
-      } catch (error) {
-        failures.push(error);
+        const commandResult = await run({ bin: 'git', args: ['worktree', 'remove', '--force', worktree], cwd: repoDir });
+        if (commandResult.exitCode !== 0) failures.push(new Error(`git worktree remove failed with exit code ${commandResult.exitCode}.`));
+      } catch {
+        failures.push(new Error('git worktree remove could not be completed.'));
       }
     }
     try {
       await this.removeDir(rootDir);
-    } catch (error) {
-      failures.push(error);
+    } catch {
+      failures.push(new Error('Temporary workspace directory removal could not be completed.'));
     }
     if (failures.length > 0) throw new AggregateError(failures, 'Workspace cleanup failed.');
   }
 }
 
-async function fetchRevision(
+async function resolveHeadTarget(
   run: CommandRunner,
   repoDir: string,
-  revision: string,
-  exactSha: boolean,
-  stage: 'base' | 'head',
+  source: NonNullable<CollectedContext['source']>,
 ): Promise<string> {
-  await runChecked(run, { bin: 'git', args: ['fetch', 'origin', revision], cwd: repoDir }, stage);
-  return exactSha ? revision : 'FETCH_HEAD';
+  if (source.type === 'github-pr' && source.prNumber) {
+    const pullRef = `refs/pull/${source.prNumber}/head:refs/diffguard/head`;
+    await runChecked(run, { bin: 'git', args: ['fetch', 'origin', pullRef], cwd: repoDir }, 'head');
+    return source.headSha ?? 'refs/diffguard/head';
+  }
+  if (source.type === 'gitlab-mr') return resolveGitLabHeadTarget(run, repoDir, source);
+
+  const advertisedHead = source.headRef ?? source.headSha;
+  if (!advertisedHead) return 'origin/HEAD';
+  await runChecked(run, { bin: 'git', args: ['fetch', 'origin', advertisedHead], cwd: repoDir }, 'head');
+  return source.headSha ?? 'FETCH_HEAD';
+}
+
+async function resolveGitLabHeadTarget(
+  run: CommandRunner,
+  repoDir: string,
+  source: NonNullable<CollectedContext['source']>,
+): Promise<string> {
+  const fetchTargets = [
+    source.mrNumber ? `refs/merge-requests/${source.mrNumber}/head:refs/diffguard/head` : undefined,
+    source.headRef,
+    source.headSha,
+  ].filter((target): target is string => Boolean(target));
+
+  for (const fetchTarget of fetchTargets) {
+    if (await tryFetch(run, repoDir, fetchTarget)) {
+      if (source.headSha) return source.headSha;
+      return fetchTarget.startsWith('refs/merge-requests/') ? 'refs/diffguard/head' : 'FETCH_HEAD';
+    }
+  }
+  if (fetchTargets.length === 0) return 'origin/HEAD';
+  throw new WorkspacePreparationError('head', 'git fetch failed for all advertised GitLab merge request revisions.');
+}
+
+async function tryFetch(run: CommandRunner, repoDir: string, fetchTarget: string): Promise<boolean> {
+  try {
+    const commandResult = await run({ bin: 'git', args: ['fetch', 'origin', fetchTarget], cwd: repoDir });
+    return commandResult.exitCode === 0 && !commandResult.timedOut;
+  } catch {
+    return false;
+  }
 }
 
 async function resolveHeadRevision(
@@ -201,9 +229,14 @@ async function resolveHeadRevision(
   worktree: string,
   fallback: string,
   stage: 'base' | 'head',
+  expectedSha?: string,
 ): Promise<string> {
-  const result = await runChecked(run, { bin: 'git', args: ['rev-parse', 'HEAD'], cwd: worktree }, stage);
-  return result.stdout.trim() || fallback;
+  const commandResult = await runChecked(run, { bin: 'git', args: ['rev-parse', 'HEAD'], cwd: worktree }, stage);
+  const revision = commandResult.stdout.trim() || fallback;
+  if (expectedSha && revision !== expectedSha) {
+    throw new WorkspacePreparationError(stage, 'checked out revision does not match the declared SHA.');
+  }
+  return revision;
 }
 
 async function runChecked(
@@ -214,13 +247,13 @@ async function runChecked(
   try {
     const commandResult = await run(spec);
     if (commandResult.exitCode !== 0 || commandResult.timedOut) {
-      const detail = commandResult.timedOut ? 'command timed out' : commandResult.stderr || `exit code ${commandResult.exitCode}`;
+      const detail = commandResult.timedOut ? 'command timed out' : `exit code ${commandResult.exitCode}`;
       throw new WorkspacePreparationError(stage, `${spec.bin} ${spec.args[0] ?? 'command'}: ${detail}`);
     }
     return commandResult;
   } catch (error) {
     if (error instanceof WorkspacePreparationError) throw error;
-    throw new WorkspacePreparationError(stage, `${spec.bin} ${spec.args[0] ?? 'command'}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    throw new WorkspacePreparationError(stage, `${spec.bin} ${spec.args[0] ?? 'command'} could not be completed.`);
   }
 }
 
