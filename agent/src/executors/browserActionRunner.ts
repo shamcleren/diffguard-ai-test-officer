@@ -168,7 +168,12 @@ export class BrowserActionRunner implements ActionRunner {
           ...(browserContext ? [() => browserContext!.close()] : []),
           ...(browser ? [() => browser!.close()] : []),
         ];
-        await Promise.allSettled(closers.map((close) => Promise.resolve().then(close)));
+        // Playwright finalizes page video while its context closes. Keep the
+        // lifecycle ordered (page → context → browser), while bounding each
+        // untrusted close operation so one hung resource cannot skip the rest.
+        for (const close of closers) {
+          await settleCleanup(Promise.resolve().then(close), 5_000);
+        }
       })();
       return cleanupPromise;
     };
@@ -182,7 +187,8 @@ export class BrowserActionRunner implements ActionRunner {
       if (action.start) {
         if (!context.browserService) throw new BrowserEnvironmentError();
         assertBrowserService(context.browserService);
-        service = await raceAbortOwned(context.browserService.start(action.start, { signal: scope.signal, timeoutMs: item.timeoutMs, baseUrl: action.baseUrl }), scope.signal, (value) => value.stop());
+        service = await raceAbortOwned(context.browserService.start(action.start, { signal: scope.signal, timeoutMs: item.timeoutMs, baseUrl: action.baseUrl }), scope.signal, (value) => Promise.resolve().then(() => value.stop()));
+        assertBrowserServiceHandle(service);
         await raceAbort(service.waitForReady(), scope.signal);
       }
       const videoPath = await safeArtifactPath(context.evidenceRoot, item.id, 'video-placeholder.webm');
@@ -258,7 +264,10 @@ export class BrowserActionRunner implements ActionRunner {
           else await removeEvidenceFile(path, context.evidenceRoot);
         } catch { /* video is optional evidence */ }
       }
-      if (service) await settleCleanup(service.stop(), 5_000);
+      // A service implementation is an optional external seam: contain both
+      // synchronous throws and rejected cleanup promises so they never mask
+      // the action result.
+      if (service) await settleCleanup(Promise.resolve().then(() => service!.stop()), 5_000);
       scope.dispose();
     }
     result.evidence = { ...result.evidence, ...(files.length > 0 ? { files } : {}) };
@@ -467,6 +476,9 @@ function raceAbortOwned<T>(operation: Promise<T>, signal: AbortSignal, dispose: 
 function throwIfAborted(signal: AbortSignal): void { if (signal.aborted) throw new BrowserEnvironmentError(); }
 function assertBrowserProvider(value: BrowserProvider): void { if (!value || typeof value.launch !== 'function') throw new BrowserEnvironmentError(); }
 function assertBrowserService(value: BrowserService): void { if (!value || typeof value.start !== 'function') throw new BrowserEnvironmentError(); }
+function assertBrowserServiceHandle(value: unknown): asserts value is Awaited<ReturnType<BrowserService['start']>> {
+  if (!value || typeof value !== 'object' || typeof (value as { waitForReady?: unknown }).waitForReady !== 'function' || typeof (value as { stop?: unknown }).stop !== 'function') throw new BrowserEnvironmentError();
+}
 function providerFromUnknown(value: unknown): BrowserProvider { if (!value || typeof value !== 'object' || typeof (value as { launch?: unknown }).launch !== 'function') throw new BrowserEnvironmentError(); return value as BrowserProvider; }
 function assertBrowser(value: BrowserLike): void { if (!value || typeof value.newContext !== 'function' || typeof value.close !== 'function') throw new BrowserEnvironmentError(); }
 function assertBrowserContext(value: BrowserContextLike): void { if (!value || typeof value.newPage !== 'function' || typeof value.route !== 'function' || typeof value.close !== 'function' || !value.tracing || typeof value.tracing.start !== 'function' || typeof value.tracing.stop !== 'function') throw new BrowserEnvironmentError(); }

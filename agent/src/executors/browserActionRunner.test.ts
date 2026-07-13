@@ -179,6 +179,29 @@ test('browser runner starts and stops a bounded service lifecycle through the ex
   assert.deepEqual(calls, ['start:http://example.test', 'ready', 'stop']);
 });
 
+test('browser runner closes page, context, then browser so video finalizes safely', async () => {
+  const fake = new FakeBrowser();
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({}), context(root));
+  assert.equal(result.status, 'passed');
+  assert.deepEqual(fake.lifecycle, ['page', 'context', 'browser']);
+});
+
+test('browser runner contains a synchronous service stop failure', async () => {
+  const fake = new FakeBrowser();
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({
+    start: { bin: 'node', args: ['server.js'], cwd: '.', envKeys: [] },
+  }), {
+    ...context(root), browserService: {
+      start: async () => ({ waitForReady: async () => undefined, stop: () => { throw new Error('stop failed'); } }),
+    },
+  });
+  assert.equal(result.status, 'passed');
+});
+
 function browserItem(overrides: Partial<Extract<TestPlanItem['action'], { kind: 'browser' }>> & { timeoutMs?: number; evidence?: TestPlanItem['evidence'] } = {}): TestPlanItem {
   const { timeoutMs, evidence, ...action } = overrides;
   return {
@@ -207,10 +230,11 @@ function fakeWorkspace(generatedDir: string): WorkspaceHandle {
 }
 
 class FakeBrowser {
-  readonly page = new FakePage();
-  readonly context = new FakeContext(this.page);
+  readonly lifecycle: string[] = [];
+  readonly page = new FakePage(this.lifecycle);
+  readonly context = new FakeContext(this.page, this.lifecycle);
   videoPath?: string;
-  readonly browser = { closed: false, newContext: async (options: { baseURL: string; serviceWorkers: 'block'; recordVideo?: { dir: string } }) => { if (options.recordVideo) this.context.enableVideo(options.recordVideo.dir, (path) => { this.videoPath = path; }); return this.context; }, close: async () => { this.browser.closed = true; } };
+  readonly browser = { closed: false, newContext: async (options: { baseURL: string; serviceWorkers: 'block'; recordVideo?: { dir: string } }) => { if (options.recordVideo) this.context.enableVideo(options.recordVideo.dir, (path) => { this.videoPath = path; }); return this.context; }, close: async () => { this.lifecycle.push('browser'); this.browser.closed = true; } };
   readonly provider: BrowserProvider = { launch: async () => this.browser };
 
   constructor(options: { blockGoto?: boolean; video?: boolean } = {}) {
@@ -235,14 +259,14 @@ class FakeContext {
   readonly routes: string[] = [];
   closed = false;
   private videoPath?: string;
-  constructor(readonly page: FakePage) {}
+  constructor(readonly page: FakePage, private readonly lifecycle: string[] = []) {}
   enableVideo(dir: string, setPath: (path: string) => void): void { this.videoPath = join(dir, 'fake-video.webm'); this.page.videoHandle = { path: async () => { await writeFile(this.videoPath as string, 'video'); setPath(this.videoPath as string); return this.videoPath as string; } }; }
   async newPage(): Promise<FakePage> { return this.page; }
   async route(pattern: string, handler: (route: RouteLike) => Promise<void>): Promise<void> {
     this.routes.push(pattern);
     void handler;
   }
-  async close(): Promise<void> { this.closed = true; }
+  async close(): Promise<void> { this.lifecycle.push('context'); this.closed = true; }
 }
 
 class FakePage {
@@ -252,6 +276,7 @@ class FakePage {
   videoHandle?: { path(): Promise<string> };
   emitConsole = false;
   private readonly listeners = new Map<string, Set<(value: unknown) => void>>();
+  constructor(private readonly lifecycle: string[] = []) {}
   async goto(url: string): Promise<void> {
     if (this.blockGoto) await new Promise<void>(() => undefined);
     this.calls.push(['goto', url]);
@@ -271,7 +296,7 @@ class FakePage {
   emit(event: string, value: unknown): void { for (const listener of this.listeners.get(event) ?? []) listener(value); }
   async screenshot(options: { path?: string }): Promise<void> { if (options.path) await writeFile(options.path, 'png'); }
   video(): { path(): Promise<string> } | undefined { return this.videoHandle; }
-  async close(): Promise<void> { this.closed = true; }
+  async close(): Promise<void> { this.lifecycle.push('page'); this.closed = true; }
 }
 
 class FakeLocator {
