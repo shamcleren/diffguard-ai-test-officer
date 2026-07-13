@@ -137,6 +137,7 @@ export class BrowserActionRunner implements ActionRunner {
     const files: FileEvidence[] = [];
     const requests: RequestEvidence[] = [];
     const requestListeners: Array<(request: RequestLike) => void> = [];
+    let collectRequests = true;
     let cleanupPromise: Promise<void> | undefined;
     const closeOwned = async (): Promise<void> => {
       if (cleanupPromise) return cleanupPromise;
@@ -166,6 +167,7 @@ export class BrowserActionRunner implements ActionRunner {
       page = await raceAbortOwned(browserContext.newPage(), scope.signal, (value) => value.close());
       assertPage(page);
       const onRequest = (request: RequestLike): void => {
+        if (!collectRequests) return;
         const evidence = requestEvidence(request, base, context.networkPolicy.allowPrivate);
         if (evidence && requests.length < this.maxRequests) requests.push(evidence);
       };
@@ -192,6 +194,7 @@ export class BrowserActionRunner implements ActionRunner {
         } catch { /* evidence failures never mask the action result */ }
       }
     } finally {
+      collectRequests = false;
       for (const listener of requestListeners) page?.off?.('request', listener);
       if (browserContext?.tracing && traceStarted) {
         try {
