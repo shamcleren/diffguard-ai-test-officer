@@ -194,13 +194,15 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
       runtimeEvents: boundRuntimeEvents(runtimeEvents),
       runtimeMetadata: { kind: runtime.kind, required: runtime.required },
     });
+    const safeMatrix = redactStructured(matrix) as TestMatrixItem[];
+    const safeEvidence = redactStructured(bundle) as typeof bundle;
     const reportInput = {
       decision: gate.decision,
       context: redactStructured(context) as typeof context,
       contract: projectContractForArtifacts(contract),
       changeAnalysis: redactStructured(change) as typeof change,
-      matrix,
-      evidence: bundle,
+      matrix: safeMatrix,
+      evidence: safeEvidence,
       projectDetection: detectProject(context),
       verificationGaps: gate.gaps,
       decisionReasons: gate.reasons,
@@ -356,6 +358,21 @@ function safeUrlOrigin(value: string | undefined): string | undefined {
   }
 }
 
+function projectSourceForArtifacts(source: Awaited<ReturnType<typeof collectContext>>['source']): unknown {
+  if (!source) return null;
+  return {
+    type: source.type,
+    ...(source.url ? { url: redactDiagnostic(source.url) } : {}),
+    ...(source.title ? { title: redactDiagnostic(source.title) } : {}),
+    ...(source.prNumber !== undefined ? { prNumber: source.prNumber } : {}),
+    ...(source.mrNumber !== undefined ? { mrNumber: source.mrNumber } : {}),
+    ...(source.baseRef ? { baseRef: redactDiagnostic(source.baseRef) } : {}),
+    ...(source.baseSha ? { baseSha: redactDiagnostic(source.baseSha) } : {}),
+    ...(source.headRef ? { headRef: redactDiagnostic(source.headRef) } : {}),
+    ...(source.headSha ? { headSha: redactDiagnostic(source.headSha) } : {}),
+  };
+}
+
 async function executeGenericItems(items: readonly TestPlanItem[], context: ExecutionContext, dependencies: WorkflowDependencies): Promise<readonly ActionResult[]> {
   if (dependencies.executeGeneric) return dependencies.executeGeneric(items, context);
   const resources = dependencies.runnerRegistry
@@ -480,7 +497,7 @@ async function writeGenericArtifacts(input: {
   const safeScan = redactStructured(input.scan);
   const safeResults = redactStructured(input.results);
   const safeGenerated = redactStructured(input.materialized);
-  const safeSource = redactStructured(input.context.source);
+  const safeSource = projectSourceForArtifacts(input.context.source);
   const safeContract = projectContractForArtifacts(input.contract);
   const safeEvents = redactStructured(input.runtimeEvents);
   await writeFile(paths.testPlanPath, JSON.stringify(safePlan, null, 2));
