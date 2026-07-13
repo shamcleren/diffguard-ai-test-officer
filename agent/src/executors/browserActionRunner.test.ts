@@ -10,7 +10,7 @@ test('browser runner executes ordered locator steps, captures request evidence, 
   const fake = new FakeBrowser();
   const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   await mkdir(root, { recursive: true });
-  const runner = new BrowserActionRunner();
+  const runner = new BrowserActionRunner({ resolve: async () => [{ address: '93.184.216.34' }] });
   const item = browserItem({
     evidence: ['browser-request', 'browser-screenshot', 'browser-trace'],
     steps: [
@@ -40,7 +40,7 @@ test('browser runner rejects cross-origin navigation and never starts a page act
   const fake = new FakeBrowser();
   const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   await mkdir(root, { recursive: true });
-  const result = await new BrowserActionRunner({ provider: fake.provider }).run(browserItem({
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({
     steps: [{ op: 'goto', path: 'https://evil.test/' }],
   }), context(root));
   assert.equal(result.status, 'not_run');
@@ -53,7 +53,7 @@ test('browser runner blocks route mocks outside the allowed origin', async () =>
   const fake = new FakeBrowser();
   const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   await mkdir(root, { recursive: true });
-  const result = await new BrowserActionRunner({ provider: fake.provider }).run(browserItem({
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({
     routeMocks: [{ urlPattern: 'https://evil.test/api', status: 200, body: { ok: true } }],
   }), context(root));
   assert.equal(result.status, 'not_run');
@@ -61,12 +61,31 @@ test('browser runner blocks route mocks outside the allowed origin', async () =>
   assert.equal(fake.context.routes.length, 0);
 });
 
+test('browser runner re-resolves every navigation and fails closed on DNS rebinding to private space', async () => {
+  const fake = new FakeBrowser();
+  let resolutions = 0;
+  const runner = new BrowserActionRunner({
+    provider: fake.provider,
+    resolve: async () => {
+      resolutions += 1;
+      return [{ address: resolutions <= 2 ? '93.184.216.34' : '127.0.0.1' }];
+    },
+  });
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await runner.run(browserItem({ steps: [{ op: 'goto', path: '/' }, { op: 'goto', path: '/next' }] }), context(root));
+  assert.equal(result.status, 'not_run');
+  assert.equal(result.category, 'environment');
+  assert.equal(resolutions, 3);
+  assert.deepEqual(fake.page.calls.map((call) => call[0]), ['goto']);
+});
+
 test('browser runner abort closes page, context, and browser and does not write late evidence', async () => {
   const fake = new FakeBrowser({ blockGoto: true });
   const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   await mkdir(root, { recursive: true });
   const controller = new AbortController();
-  const running = new BrowserActionRunner({ provider: fake.provider }).run(browserItem({
+  const running = new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({
     timeoutMs: 5_000,
     steps: [{ op: 'goto', path: '/' }],
   }), context(root, controller.signal));
@@ -78,6 +97,18 @@ test('browser runner abort closes page, context, and browser and does not write 
   assert.equal(fake.page.closed, true);
   assert.equal(fake.context.closed, true);
   assert.equal(fake.browser.closed, true);
+});
+
+test('browser runner fails closed for start commands without a bounded service lifecycle seam', async () => {
+  const fake = new FakeBrowser();
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({
+    start: { bin: 'npm', args: ['run', 'dev'], cwd: '.', envKeys: [] },
+  }), context(root));
+  assert.equal(result.status, 'not_run');
+  assert.equal(result.category, 'environment');
+  assert.equal(fake.browser.closed, false);
 });
 
 function browserItem(overrides: Partial<Extract<TestPlanItem['action'], { kind: 'browser' }>> & { timeoutMs?: number; evidence?: TestPlanItem['evidence'] } = {}): TestPlanItem {
