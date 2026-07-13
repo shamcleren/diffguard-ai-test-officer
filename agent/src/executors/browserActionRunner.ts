@@ -142,11 +142,12 @@ export class BrowserActionRunner implements ActionRunner {
     const closeOwned = async (): Promise<void> => {
       if (cleanupPromise) return cleanupPromise;
       cleanupPromise = (async () => {
-        await Promise.allSettled([
-          ...(page ? [page.close()] : []),
-          ...(browserContext ? [browserContext.close()] : []),
-          ...(browser ? [browser.close()] : []),
-        ]);
+        const closers: Array<() => Promise<void>> = [
+          ...(page ? [() => page!.close()] : []),
+          ...(browserContext ? [() => browserContext!.close()] : []),
+          ...(browser ? [() => browser!.close()] : []),
+        ];
+        await Promise.allSettled(closers.map((close) => Promise.resolve().then(close)));
       })();
       return cleanupPromise;
     };
