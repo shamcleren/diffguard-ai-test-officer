@@ -50,6 +50,22 @@ test('run preserves the legacy llm option', async () => {
   assert.equal(workflowInput.llmMode, 'required');
 });
 
+test('run --ci maps quality decisions to injectable exit codes without exiting', async () => {
+  const workflowInputs: WorkflowInput[] = [];
+  const exitCodes: number[] = [];
+  const program = createProgram({
+    ...createDependencies(workflowInputs),
+    setExitCode: (code: number) => exitCodes.push(code),
+    runWorkflow: async (input: WorkflowInput): Promise<WorkflowResult> => {
+      workflowInputs.push(input);
+      return { decision: '需要人工确认', reportPath: 'report.md', htmlReportPath: 'report.html', evidencePath: 'evidence.json' };
+    },
+  });
+  await program.parseAsync(['run', '--diff', 'change.diff', '--ci'], { from: 'user' });
+  assert.equal(workflowInputs[0]?.ci, true);
+  assert.deepEqual(exitCodes, [2]);
+});
+
 function createDependencies(workflowInputs: WorkflowInput[]) {
   return {
     loadDotEnvLocalIntoEnv: async () => undefined,

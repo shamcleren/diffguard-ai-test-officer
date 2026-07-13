@@ -13,6 +13,7 @@ interface ProgramDependencies {
   loadDotEnvLocalIntoEnv: typeof loadDotEnvLocalIntoEnv;
   runWorkflow: typeof runWorkflow;
   writeLine: (line: string) => void;
+  setExitCode?: (code: number) => void;
 }
 
 interface RunCommandOptions {
@@ -25,12 +26,14 @@ interface RunCommandOptions {
   runtime: string;
   browserMock: string;
   out: string;
+  ci: boolean;
 }
 
 const defaultDependencies: ProgramDependencies = {
   loadDotEnvLocalIntoEnv,
   runWorkflow,
   writeLine: (line) => console.log(line),
+  setExitCode: (code) => { process.exitCode = code; },
 };
 
 export function createProgram(dependencies: ProgramDependencies = defaultDependencies): Command {
@@ -45,11 +48,12 @@ export function createProgram(dependencies: ProgramDependencies = defaultDepende
     .option('--diff <path>', 'PR diff 文件路径')
     .option('--pr-url <url>', 'GitHub PR URL 或 pulls 列表 URL')
     .option('--requirement <path>', '需求文档路径')
-    .option('--contract <path>', 'ai-test.yaml 接入契约路径', 'ai-test.yaml')
+    .option('--contract <path>', 'ai-test.yaml 接入契约路径或 auto', 'ai-test.yaml')
     .option('--mode <mode>', 'dry-run | execute', 'dry-run')
     .option('--llm <mode>', 'auto | off | required', 'auto')
     .option('--runtime <mode>', RUNTIME_MODES.join(' | '), 'auto')
     .option('--browser-mock <mode>', BROWSER_MOCK_MODES.join(' | '), 'deny')
+    .option('--ci', 'CI 模式：不建议合并=1，需要人工确认=2', false)
     .option('--out <path>', '报告输出目录', 'reports')
     .action(async (options: RunCommandOptions) => runCommand(options, dependencies));
 
@@ -64,6 +68,10 @@ async function runCommand(options: RunCommandOptions, dependencies: ProgramDepen
   dependencies.writeLine(`Report: ${workflowResult.reportPath}`);
   dependencies.writeLine(`HTML Report: ${workflowResult.htmlReportPath}`);
   dependencies.writeLine(`Evidence: ${workflowResult.evidencePath}`);
+  if (options.ci) {
+    const exitCode = workflowResult.decision === '不建议合并' ? 1 : workflowResult.decision === '需要人工确认' ? 2 : 0;
+    dependencies.setExitCode?.(exitCode);
+  }
 }
 
 function toWorkflowInput(options: RunCommandOptions): WorkflowInput {
@@ -84,6 +92,7 @@ function toWorkflowInput(options: RunCommandOptions): WorkflowInput {
     runtimeMode,
     browserMock,
     outDir: options.out,
+    ci: options.ci,
   };
 }
 

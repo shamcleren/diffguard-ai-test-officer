@@ -3,6 +3,27 @@ import { test } from 'node:test';
 import { evaluateQualityGate } from './qualityGate.js';
 import type { ChangeAnalysis, DeployContract, TestMatrixItem } from '../types.js';
 import type { ProjectDetection } from '../detectors/projectDetector.js';
+import type { TestPlan } from '../planners/testPlan.js';
+import type { ActionResult } from '../executors/actionResult.js';
+
+test('evaluateQualityGate requires confirmation for an unexecuted high-risk browser item', () => {
+  const plan: TestPlan = {
+    version: 1,
+    items: [{
+      id: 'BROWSER-001', title: 'browser journey', comparison: 'head-only',
+      risk: { level: 'high', reason: 'frontend journey' }, source: 'diff',
+      oracle: 'real browser integration must pass', evidence: ['browser-dom'], timeoutMs: 1_000,
+      action: { kind: 'browser', baseUrl: 'http://localhost:3000', routeMocks: [], steps: [{ op: 'goto', path: '/' }] },
+    }],
+    generatedArtifacts: [], gaps: [],
+  };
+  const result = evaluateQualityGate({ plan, results: [{
+    id: 'BROWSER-001', title: 'browser journey', risk: 'high', status: 'not_run', category: 'environment',
+    reason: 'Browser environment unavailable', evidence: {},
+  } satisfies ActionResult] });
+  assert.equal(result.decision, '需要人工确认');
+  assert.ok(result.gaps.some((gap) => gap.id.includes('BROWSER-001')));
+});
 
 test('evaluateQualityGate requires confirmation when high-risk concerns only have generic regression coverage', () => {
   const result = evaluateQualityGate({

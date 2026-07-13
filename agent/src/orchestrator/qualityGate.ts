@@ -1,13 +1,18 @@
 import type { CollectedContext } from '../collectors/contextCollector.js';
 import type { ProjectDetection } from '../detectors/projectDetector.js';
 import type { ChangeAnalysis, DeployContract, Decision, QualityGateResult, TestMatrixItem, VerificationGap } from '../types.js';
+import type { TestPlan } from '../planners/testPlan.js';
+import type { ActionResult } from '../executors/actionResult.js';
 
 export interface QualityGateInput {
-  matrix: TestMatrixItem[];
-  changeAnalysis: ChangeAnalysis;
+  matrix?: TestMatrixItem[];
+  changeAnalysis?: ChangeAnalysis;
   projectDetection?: ProjectDetection;
   context?: CollectedContext;
   contract?: DeployContract;
+  plan?: TestPlan;
+  results?: readonly ActionResult[];
+  gaps?: VerificationGap[];
 }
 
 interface RiskConcern {
@@ -40,13 +45,23 @@ const CONCERN_CATALOG: RiskConcern[] = [
 ];
 
 export function evaluateQualityGate(input: QualityGateInput): QualityGateResult {
+  if (input.plan && input.results) return evaluateGenericQualityGate(input.plan, input.results, input.gaps ?? []);
+  if (!input.matrix || !input.changeAnalysis) {
+    return {
+      decision: '需要人工确认',
+      gaps: [{ id: 'gap-workflow-input', severity: 'blocking', title: '质量门禁输入不完整', detail: '缺少可评估的测试矩阵或通用 TestPlan 结果。' }],
+      reasons: ['质量门禁输入不完整，无法自动判断。'],
+    };
+  }
+  const matrix = input.matrix;
+  const changeAnalysis = input.changeAnalysis;
   const gaps = [
     ...projectDetectionGaps(input),
     ...contractGaps(input),
-    ...coverageGaps(input),
+    ...coverageGaps({ ...input, matrix, changeAnalysis }),
   ];
   const reasons: string[] = [];
-  const highRiskFailures = input.matrix.filter((item) => item.risk === 'high' && item.status === 'failed');
+  const highRiskFailures = matrix.filter((item) => item.risk === 'high' && item.status === 'failed');
 
   if (highRiskFailures.some((item) => isPrAttributableFailure(item.failureCategory))) {
     reasons.push('存在可归因到当前变更的高风险失败项。');
@@ -57,7 +72,7 @@ export function evaluateQualityGate(input: QualityGateInput): QualityGateResult 
     reasons.push('存在高风险失败项，但当前归因不足，需要人工确认。');
   }
 
-  if (input.matrix.some((item) => item.risk === 'high' && (item.status === 'not_run' || item.status === 'skipped'))) {
+  if (matrix.some((item) => item.risk === 'high' && (item.status === 'not_run' || item.status === 'skipped'))) {
     reasons.push('存在高风险矩阵项未执行或被跳过。');
   }
 
@@ -71,6 +86,56 @@ export function evaluateQualityGate(input: QualityGateInput): QualityGateResult 
     decision,
     gaps,
     reasons: reasons.length > 0 ? reasons : ['所有高风险矩阵项均通过，且未发现阻断级验证缺口。'],
+  };
+}
+
+function evaluateGenericQualityGate(
+  plan: TestPlan,
+  results: readonly ActionResult[],
+  suppliedGaps: readonly VerificationGap[],
+): QualityGateResult {
+  const gaps = [...suppliedGaps];
+  const byId = new Map(results.map((result) => [result.id, result]));
+  const highRisk = plan.items.filter((item) => item.risk.level === 'high');
+  const reasons: string[] = [];
+  let attributableFailure = false;
+
+  for (const item of highRisk) {
+    const result = byId.get(item.id);
+    if (!result || result.status === 'not_run' || result.status === 'skipped') {
+      gaps.push({
+        id: `gap-${item.id}-not-run`, severity: 'blocking',
+        title: '高风险测试未执行', detail: `高风险计划项 ${item.id} 未获得实际执行结果，不能自动放行。`, relatedRisk: item.risk.reason,
+      });
+      continue;
+    }
+    if (result.category === 'environment' || /(?:runtime|required|invalid|environment|unavailable)/i.test(result.reason ?? '')) {
+      gaps.push({
+        id: `gap-${item.id}-environment`, severity: 'blocking',
+        title: '高风险运行环境不可用', detail: `计划项 ${item.id} 的实际运行环境或 required runtime 不可用：${result.reason ?? 'unknown'}。`, relatedRisk: item.risk.reason,
+      });
+      continue;
+    }
+    if (result.status === 'failed' && isPrAttributableFailure(result.category)) attributableFailure = true;
+    if (result.status === 'passed' && item.action.kind === 'mock' && /(?:real|integration|真实|集成)/i.test(`${item.source} ${item.oracle}`)) {
+      gaps.push({
+        id: `gap-${item.id}-mock-only`, severity: 'blocking',
+        title: '仅有 Mock 证据', detail: `计划项 ${item.id} 要求真实集成验证，但实际仅执行了 Mock action。`, relatedRisk: item.risk.reason,
+      });
+    }
+  }
+  if (attributableFailure) {
+    reasons.push('存在可归因到当前变更的高风险失败项。');
+    return { decision: '不建议合并', gaps, reasons };
+  }
+  if (gaps.some((gap) => gap.severity === 'blocking')) {
+    reasons.push('存在阻断级验证缺口，不能给出建议合并。');
+    return { decision: '需要人工确认', gaps, reasons };
+  }
+  return {
+    decision: '建议合并',
+    gaps,
+    reasons: ['所有高风险 TestPlan 项均有实际通过结果，且未发现阻断级验证缺口。'],
   };
 }
 
@@ -100,11 +165,13 @@ function contractGaps(input: QualityGateInput): VerificationGap[] {
 }
 
 function coverageGaps(input: QualityGateInput): VerificationGap[] {
-  if (input.changeAnalysis.riskLevel !== 'high') return [];
+  const changeAnalysis = input.changeAnalysis;
+  const matrix = input.matrix;
+  if (!changeAnalysis || !matrix || changeAnalysis.riskLevel !== 'high') return [];
 
-  const concerns = extractRiskConcerns(input.changeAnalysis);
+  const concerns = extractRiskConcerns(changeAnalysis);
   if (concerns.length === 0) {
-    return hasOnlyGenericCoverage(input.matrix)
+    return hasOnlyGenericCoverage(matrix)
       ? [{
         id: 'gap-risk-generic',
         severity: 'blocking',
@@ -115,7 +182,7 @@ function coverageGaps(input: QualityGateInput): VerificationGap[] {
   }
 
   return concerns
-    .filter((concern) => !hasPassedDedicatedCoverage(concern, input.matrix))
+    .filter((concern) => !hasPassedDedicatedCoverage(concern, matrix))
     .map((concern) => ({
       id: `gap-risk-${concern.id}`,
       severity: 'blocking' as const,

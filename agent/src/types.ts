@@ -19,6 +19,7 @@ export interface WorkflowInput {
   runtimeMode?: RuntimeMode;
   browserMock: 'allow' | 'deny';
   outDir: string;
+  ci?: boolean;
 }
 
 export interface ChangeFile {
@@ -178,4 +179,5 @@ export interface WorkflowResult {
   reportPath: string;
   htmlReportPath: string;
   evidencePath: string;
+  artifactPaths?: Readonly<Record<string, string>>;
 }

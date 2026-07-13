@@ -21,6 +21,7 @@ export interface ReportInput {
   projectDetection?: ProjectDetection;
   verificationGaps?: VerificationGap[];
   decisionReasons?: string[];
+  artifactPaths?: Readonly<Record<string, string>>;
 }
 
 export function generateReport(input: ReportInput): string {
@@ -94,6 +95,7 @@ ${renderFailureAnalysis(input.evidence.failureAnalysis ?? [])}
 - evidence bundle: \`${outDir}/evidence-bundle.json\`
 - failure analysis: \`${outDir}/failure-analysis.json\`
 - quality gate: \`${outDir}/quality-gate.json\`
+${renderGenericArtifactMarkdown(input.artifactPaths)}
 
 ### 项目识别
 
@@ -446,6 +448,7 @@ export function generateHtmlReport(input: ReportInput): string {
         ${renderArtifactLink('evidence bundle', `${outDir}/evidence-bundle.json`)}
         ${renderArtifactLink('failure analysis', `${outDir}/failure-analysis.json`)}
         ${renderArtifactLink('quality gate', `${outDir}/quality-gate.json`)}
+        ${renderGenericArtifactLinks(input.artifactPaths)}
       </ul>
       <h3>项目识别</h3>
       ${renderHtmlProjectDetection(input.projectDetection)}
@@ -817,6 +820,22 @@ function renderHtmlMultiline(text: string): string {
 function renderArtifactLink(label: string, path: string): string {
   const href = path.split(/[\\/]/).pop() ?? path;
   return `<li><span class="muted">${escapeHtml(label)}：</span><a href="${escapeHtml(href)}">${escapeHtml(path)}</a></li>`;
+}
+
+function renderGenericArtifactMarkdown(paths: Readonly<Record<string, string>> | undefined): string {
+  if (!paths) return '';
+  return Object.entries(paths)
+    .filter(([key]) => !['reportPath', 'htmlReportPath'].includes(key))
+    .map(([key, path]) => `- ${key}: \`${path}\``)
+    .join('\n');
+}
+
+function renderGenericArtifactLinks(paths: Readonly<Record<string, string>> | undefined): string {
+  if (!paths) return '';
+  return Object.entries(paths)
+    .filter(([key]) => !['reportPath', 'htmlReportPath'].includes(key))
+    .map(([key, path]) => renderArtifactLink(key, path))
+    .join('\n        ');
 }
 
 function renderRiskBadge(risk: TestMatrixItem['risk']): string {
