@@ -242,7 +242,8 @@ export class BrowserActionRunner implements ActionRunner {
       const mock = mocks.find((candidate) => (candidate.method === undefined || candidate.method === request.method().toUpperCase()) && matchesPattern(candidate.pattern, requestUrl));
       if (!mock) { await route.continue(); return; }
       const body = mock.body === undefined ? undefined : stringifyCanonicalJson(mock.body);
-      await route.fulfill({ status: mock.status, ...(mock.headers ? { headers: mock.headers } : {}), ...(body !== undefined ? { body } : {}) });
+      const headers = body === undefined ? mock.headers : { ...(mock.headers ?? {}), ...(Object.keys(mock.headers ?? {}).some((name) => name.toLowerCase() === 'content-type') ? {} : { 'content-type': 'application/json' }) };
+      await route.fulfill({ status: mock.status, ...(headers ? { headers } : {}), ...(body !== undefined ? { body } : {}) });
     });
   }
 
@@ -417,7 +418,7 @@ function validateHeaders(headers: Record<string, string> | undefined): void { if
 function assertNetworkAddress(hostname: string, allowPrivate: boolean): void { if (!isHostAllowed(hostname, allowPrivate)) throw new BrowserEnvironmentError(); }
 function isHostAllowed(hostname: string, allowPrivate: boolean): boolean { if (hostname === 'localhost' || hostname.endsWith('.localhost')) return allowPrivate; if (!hostname.includes(':') && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(hostname)) return true; return isAllowedNetworkAddress(hostname, { allowPrivate }); }
 function requestEvidence(request: RequestLike, base: URL, allowPrivate: boolean): RequestEvidence | undefined { try { const url = parseRequestUrl(request.url()); if (url.origin !== base.origin || !isHostAllowed(url.hostname, allowPrivate)) return undefined; const raw = request.postData?.() ?? undefined; const body = raw !== undefined && Buffer.byteLength(raw, 'utf8') <= MAX_REQUEST_BODY_BYTES ? safeJsonOrText(raw) : '[REDACTED]'; return { method: request.method().toUpperCase(), url: `${url.origin}${url.pathname}`, path: url.pathname, ...(body !== undefined ? { body } : {}) }; } catch { return undefined; } }
-function safeJsonOrText(raw: string): JsonValue | string { try { return parsePlainJson(raw); } catch { return raw.length > 16_384 ? '[REDACTED]' : raw; } }
+function safeJsonOrText(raw: string): JsonValue | string { try { return parsePlainJson(raw); } catch { return '[REDACTED]'; } }
 function wantsEvidence(item: TestPlanItem, kind: string): boolean { return item.evidence.some((entry) => (typeof entry === 'string' ? entry : entry.kind) === kind); }
 
 async function safeArtifactPath(root: string, id: string, file: string): Promise<string> { const rootPath = resolve(root); try { if ((await lstat(rootPath)).isSymbolicLink()) throw new Error('Evidence root is a symlink.'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } await mkdir(rootPath, { recursive: true }); const rootReal = await realpath(rootPath); const dir = resolve(rootReal, 'browser', id.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 96)); if (!isInside(rootReal, dir)) throw new Error('Evidence path escaped root.'); await mkdir(dir, { recursive: true }); const realDir = await realpath(dir); if (!isInside(rootReal, realDir)) throw new Error('Evidence directory escaped root.'); const target = resolve(realDir, file); if (!isInside(rootReal, target)) throw new Error('Evidence file escaped root.'); try { await lstat(target); throw new Error('Evidence target already exists.'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } return target; }
