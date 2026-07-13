@@ -48,7 +48,7 @@ export function createProgram(dependencies: ProgramDependencies = defaultDepende
     .option('--diff <path>', 'PR diff 文件路径')
     .option('--pr-url <url>', 'GitHub PR URL 或 pulls 列表 URL')
     .option('--requirement <path>', '需求文档路径')
-    .option('--contract <path>', 'ai-test.yaml 接入契约路径或 auto', 'ai-test.yaml')
+    .option('--contract <path>', 'ai-test.yaml 接入契约路径或 auto', 'auto')
     .option('--mode <mode>', 'dry-run | execute', 'dry-run')
     .option('--llm <mode>', 'auto | off | required', 'auto')
     .option('--runtime <mode>', RUNTIME_MODES.join(' | '), 'auto')
