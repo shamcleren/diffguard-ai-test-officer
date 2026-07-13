@@ -1,0 +1,176 @@
+import assert from 'node:assert/strict';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { TestPlanItem } from '../planners/testPlan.js';
+import type { WorkspaceHandle } from '../workspace/workspaceManager.js';
+import { BrowserActionRunner, type BrowserProvider, type RouteLike } from './browserActionRunner.js';
+
+test('browser runner executes ordered locator steps, captures request evidence, and closes owned resources', async () => {
+  const fake = new FakeBrowser();
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const runner = new BrowserActionRunner({ provider: fake.provider });
+  const item = browserItem({
+    evidence: ['browser-request', 'browser-screenshot', 'browser-trace'],
+    steps: [
+      { op: 'goto', path: '/' },
+      { op: 'fill', locator: { by: 'placeholder', value: 'Query' }, value: 'hello' },
+      { op: 'click', locator: { by: 'role', value: 'button', name: 'Search' } },
+      { op: 'assertVisible', locator: { by: 'testId', value: 'result' } },
+      { op: 'assertText', locator: { by: 'text', value: 'Result' }, value: 'Result' },
+      { op: 'assertRequestJson', urlPattern: 'http://example.test/api/search', path: '/q', equals: 'hello' },
+    ],
+  });
+  const result = await runner.run(item, context(root));
+  assert.equal(result.status, 'passed');
+  assert.equal(result.category, undefined);
+  assert.equal(fake.browser.closed, true);
+  assert.equal(fake.context.closed, true);
+  assert.equal(fake.page.closed, true);
+  assert.equal(fake.context.tracing.started, true);
+  assert.equal(fake.context.tracing.stopped, true);
+  assert.deepEqual(fake.page.calls.map((call) => call[0]), ['goto', 'fill', 'click', 'visible', 'text']);
+  assert.ok(result.evidence.requests?.some((entry) => entry.matched));
+  assert.ok(result.evidence.files?.some((entry) => entry.kind === 'screenshot'));
+  assert.ok(result.evidence.files?.some((entry) => entry.kind === 'trace'));
+});
+
+test('browser runner rejects cross-origin navigation and never starts a page action', async () => {
+  const fake = new FakeBrowser();
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({ provider: fake.provider }).run(browserItem({
+    steps: [{ op: 'goto', path: 'https://evil.test/' }],
+  }), context(root));
+  assert.equal(result.status, 'not_run');
+  assert.equal(result.category, 'environment');
+  assert.equal(fake.page.calls.length, 0);
+  assert.equal(fake.browser.closed, false);
+});
+
+test('browser runner blocks route mocks outside the allowed origin', async () => {
+  const fake = new FakeBrowser();
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({ provider: fake.provider }).run(browserItem({
+    routeMocks: [{ urlPattern: 'https://evil.test/api', status: 200, body: { ok: true } }],
+  }), context(root));
+  assert.equal(result.status, 'not_run');
+  assert.equal(result.category, 'environment');
+  assert.equal(fake.context.routes.length, 0);
+});
+
+test('browser runner abort closes page, context, and browser and does not write late evidence', async () => {
+  const fake = new FakeBrowser({ blockGoto: true });
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const controller = new AbortController();
+  const running = new BrowserActionRunner({ provider: fake.provider }).run(browserItem({
+    timeoutMs: 5_000,
+    steps: [{ op: 'goto', path: '/' }],
+  }), context(root, controller.signal));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  controller.abort();
+  const result = await running;
+  assert.equal(result.status, 'not_run');
+  assert.equal(result.category, 'environment');
+  assert.equal(fake.page.closed, true);
+  assert.equal(fake.context.closed, true);
+  assert.equal(fake.browser.closed, true);
+});
+
+function browserItem(overrides: Partial<Extract<TestPlanItem['action'], { kind: 'browser' }>> & { timeoutMs?: number; evidence?: TestPlanItem['evidence'] } = {}): TestPlanItem {
+  const { timeoutMs, evidence, ...action } = overrides;
+  return {
+    id: 'BROWSER-001', title: 'browser', comparison: 'head-only', risk: { level: 'medium', reason: 'test' },
+    source: 'test', oracle: 'browser', evidence: evidence ?? [], timeoutMs: timeoutMs ?? 1_000,
+    action: {
+      kind: 'browser', baseUrl: 'http://example.test', routeMocks: [], steps: [{ op: 'goto', path: '/' }], ...action,
+    },
+  } as TestPlanItem;
+}
+
+function context(evidenceRoot: string, signal?: AbortSignal) {
+  return {
+    workspace: fakeWorkspace(evidenceRoot), evidenceRoot, allowedOrigins: ['http://example.test'],
+    networkPolicy: { allowPrivate: false }, ...(signal ? { signal } : {}),
+  };
+}
+
+function fakeWorkspace(generatedDir: string): WorkspaceHandle {
+  return {
+    rootDir: generatedDir, repoDir: generatedDir, headDir: generatedDir, generatedDir,
+    revisions: Object.freeze({}), source: { type: 'file', repoRoot: generatedDir }, resolveGenerated: () => join(generatedDir, 'x'),
+    preflightGenerated: async () => join(generatedDir, 'x'), removeGenerated: async () => undefined,
+    markExecutionStarted: () => undefined, writeGenerated: async () => join(generatedDir, 'x'), cleanup: async () => undefined,
+  };
+}
+
+class FakeBrowser {
+  readonly page = new FakePage();
+  readonly context = new FakeContext(this.page);
+  readonly browser = { closed: false, newContext: async () => this.context, close: async () => { this.browser.closed = true; } };
+  readonly provider: BrowserProvider = { launch: async () => this.browser };
+
+  constructor(options: { blockGoto?: boolean } = {}) {
+    this.page.blockGoto = options.blockGoto ?? false;
+  }
+}
+
+class FakeTracing {
+  started = false;
+  stopped = false;
+  async start(): Promise<void> { this.started = true; }
+  async stop(options: { path?: string } = {}): Promise<void> {
+    this.stopped = true;
+    if (options.path) await writeFile(options.path, 'trace');
+  }
+}
+
+class FakeContext {
+  readonly tracing = new FakeTracing();
+  readonly routes: string[] = [];
+  closed = false;
+  constructor(readonly page: FakePage) {}
+  async newPage(): Promise<FakePage> { return this.page; }
+  async route(pattern: string, handler: (route: RouteLike) => Promise<void>): Promise<void> {
+    this.routes.push(pattern);
+    void handler;
+  }
+  async close(): Promise<void> { this.closed = true; }
+}
+
+class FakePage {
+  blockGoto = false;
+  closed = false;
+  calls: Array<[string, ...unknown[]]> = [];
+  private readonly listeners = new Map<string, Set<(value: unknown) => void>>();
+  async goto(url: string): Promise<void> {
+    if (this.blockGoto) await new Promise<void>(() => undefined);
+    this.calls.push(['goto', url]);
+  }
+  locator(kind: string, value: string): FakeLocator {
+    return new FakeLocator(this, kind, value);
+  }
+  on(event: string, listener: (value: unknown) => void): void {
+    const listeners = this.listeners.get(event) ?? new Set();
+    listeners.add(listener); this.listeners.set(event, listeners);
+  }
+  off(event: string, listener: (value: unknown) => void): void { this.listeners.get(event)?.delete(listener); }
+  emit(event: string, value: unknown): void { for (const listener of this.listeners.get(event) ?? []) listener(value); }
+  async screenshot(options: { path?: string }): Promise<void> { if (options.path) await writeFile(options.path, 'png'); }
+  async close(): Promise<void> { this.closed = true; }
+}
+
+class FakeLocator {
+  constructor(private readonly page: FakePage, private readonly kind: string, private readonly value: string) {}
+  async click(): Promise<void> {
+    this.page.calls.push(['click', this.kind, this.value]);
+    this.page.emit('request', { url: () => 'http://example.test/api/search', method: () => 'POST', postData: () => JSON.stringify({ q: 'hello' }) });
+  }
+  async fill(value: string): Promise<void> { this.page.calls.push(['fill', this.kind, this.value, value]); }
+  async isVisible(): Promise<boolean> { this.page.calls.push(['visible', this.kind, this.value]); return true; }
+  async isHidden(): Promise<boolean> { this.page.calls.push(['hidden', this.kind, this.value]); return true; }
+  async textContent(): Promise<string> { this.page.calls.push(['text', this.kind, this.value]); return 'Result'; }
+}

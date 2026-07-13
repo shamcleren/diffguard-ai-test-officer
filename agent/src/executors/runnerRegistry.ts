@@ -4,6 +4,7 @@ import { normalizeActionResult, type ActionResult } from './actionResult.js';
 import type { ExecutionSandboxProvider } from './executionSandbox.js';
 import type { SandboxedCommandExecutor, TrustedEnvResolver } from './nativeActionRunner.js';
 import type { SafeHttpTransport } from './safeHttpTransport.js';
+import { BrowserActionRunner } from './browserActionRunner.js';
 
 export interface ExecutionContext {
   workspace: WorkspaceHandle;
@@ -32,8 +33,11 @@ export interface RunnerRegistryOptions {
 
 export class RunnerRegistry {
   private readonly sealedWorkspaces = new WeakSet<object>();
+  private readonly runners: RunnerRegistryOptions;
 
-  constructor(private readonly runners: RunnerRegistryOptions) {}
+  constructor(runners: RunnerRegistryOptions = {}) {
+    this.runners = { ...runners, browser: runners.browser ?? new BrowserActionRunner() };
+  }
 
   async execute(item: TestPlanItem, context: ExecutionContext): Promise<Readonly<ActionResult>> {
     if (!this.sealedWorkspaces.has(context.workspace)) {

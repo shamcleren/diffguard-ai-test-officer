@@ -1,0 +1,416 @@
+import { mkdir, lstat, realpath } from 'node:fs/promises';
+import { lookup } from 'node:dns/promises';
+import { dirname, relative, resolve, sep } from 'node:path';
+import { chromium } from '@playwright/test';
+import type { JsonValue, TestPlanItem } from '../planners/testPlan.js';
+import { stringifyCanonicalJson } from '../runtime/canonicalJson.js';
+import { normalizeActionResult, type ActionResult, type FileEvidence, type RequestEvidence } from './actionResult.js';
+import { evaluateJsonAssertion, parsePlainJson } from './jsonAssertions.js';
+import type { ActionRunner, ExecutionContext } from './runnerRegistry.js';
+import { isAllowedNetworkAddress } from './safeHttpTransport.js';
+
+const MAX_REQUESTS = 128;
+const MAX_REQUEST_BODY_BYTES = 256 * 1024;
+const MAX_ROUTE_BODY_BYTES = 256 * 1024;
+const MAX_ROUTE_HEADERS = 64;
+const MAX_ROUTE_HEADER_VALUE = 4_096;
+const MAX_PATTERN = 4_096;
+const ABSOLUTE_URL = /^[Hh][Tt][Tt][Pp][Ss]?:\/\/[^\u0000-\u0020\u007f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+$/u;
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/** Deliberately small structural seam. Tests can supply a fake without launching Chromium. */
+export interface BrowserProvider {
+  launch(options: { headless: true }): Promise<BrowserLike>;
+}
+
+export interface BrowserLike {
+  newContext(options: { baseURL: string; serviceWorkers: 'block' }): Promise<BrowserContextLike>;
+  close(): Promise<void>;
+}
+
+export interface BrowserContextLike {
+  newPage(): Promise<PageLike>;
+  route(pattern: string, handler: (route: RouteLike) => void | Promise<void>): Promise<unknown>;
+  close(): Promise<void>;
+  tracing?: TracingLike;
+}
+
+export interface TracingLike {
+  start(options?: { screenshots?: boolean; snapshots?: boolean }): Promise<void>;
+  stop(options?: { path?: string }): Promise<void>;
+}
+
+export interface PageLike {
+  goto(url: string, options?: { timeout?: number; waitUntil?: string }): Promise<unknown>;
+  locator(selector: string, options?: Record<string, unknown>): LocatorLike;
+  getByRole?(role: string, options?: { name?: string }): LocatorLike;
+  getByText?(text: string): LocatorLike;
+  getByLabel?(text: string): LocatorLike;
+  getByPlaceholder?(text: string): LocatorLike;
+  getByTestId?(testId: string): LocatorLike;
+  screenshot(options: { path: string; timeout?: number; fullPage?: boolean }): Promise<unknown>;
+  on?(event: 'request', listener: (request: RequestLike) => void): void;
+  off?(event: 'request', listener: (request: RequestLike) => void): void;
+  close(): Promise<void>;
+}
+
+export interface LocatorLike {
+  click(options?: { timeout?: number }): Promise<void>;
+  fill(value: string, options?: { timeout?: number }): Promise<void>;
+  isVisible(options?: { timeout?: number }): Promise<boolean>;
+  isHidden(options?: { timeout?: number }): Promise<boolean>;
+  textContent(options?: { timeout?: number }): Promise<string | null>;
+}
+
+export interface RequestLike {
+  url(): string;
+  method(): string;
+  postData?(): string | null;
+}
+
+export interface RouteLike {
+  request?(): RequestLike;
+  fulfill(options: { status: number; headers?: Record<string, string>; body?: string }): Promise<void>;
+  continue(): Promise<void>;
+  abort(errorCode?: string): Promise<void>;
+}
+
+export interface BrowserActionRunnerOptions {
+  provider?: BrowserProvider;
+  maxRequests?: number;
+  /** Optional DNS seam; injected providers may omit it so fakes do not need network access. */
+  resolve?: (hostname: string) => Promise<readonly { address: string }[]>;
+}
+
+const defaultProvider: BrowserProvider = {
+  launch: ({ headless }) => chromium.launch({ headless }),
+};
+
+export class BrowserActionRunner implements ActionRunner {
+  private readonly provider: BrowserProvider;
+  private readonly maxRequests: number;
+  private readonly resolveHost?: (hostname: string) => Promise<readonly { address: string }[]>;
+
+  constructor(options: BrowserActionRunnerOptions = {}) {
+    this.provider = options.provider ?? defaultProvider;
+    this.maxRequests = options.maxRequests ?? MAX_REQUESTS;
+    this.resolveHost = options.resolve ?? (this.provider === defaultProvider
+      ? async (hostname) => (await lookup(hostname, { all: true, verbatim: true })).map((entry) => ({ address: entry.address }))
+      : undefined);
+    if (!Number.isSafeInteger(this.maxRequests) || this.maxRequests <= 0 || this.maxRequests > MAX_REQUESTS) {
+      throw new Error('Browser request evidence limit is invalid.');
+    }
+  }
+
+  async run(item: TestPlanItem, context: ExecutionContext): Promise<ActionResult> {
+    if (item.action.kind !== 'browser') throw new Error('BrowserActionRunner received a non-browser action.');
+    const action = item.action;
+    if (action.start) return normalized(failure(item, 'not_run', 'environment', 'Browser start commands are disabled.'), context);
+
+    let base: URL;
+    let allowedOrigins: Set<string>;
+    try {
+      base = parseBaseUrl(action.baseUrl);
+      allowedOrigins = parseAllowedOrigins(context.allowedOrigins);
+      if (!allowedOrigins.has(base.origin)) throw new Error('Browser base origin is not allowed.');
+      assertNetworkAddress(base.hostname, context.networkPolicy.allowPrivate);
+      validateBrowserAction(action, base);
+    } catch {
+      return normalized(failure(item, 'not_run', 'environment', 'Browser action URL or policy is not allowed.'), context);
+    }
+
+    const scope = createDeadline(item.timeoutMs, context.signal);
+    let browser: BrowserLike | undefined;
+    let browserContext: BrowserContextLike | undefined;
+    let page: PageLike | undefined;
+    let traceStarted = false;
+    let result: ActionResult;
+    const files: FileEvidence[] = [];
+    const requests: RequestEvidence[] = [];
+    const requestListeners: Array<(request: RequestLike) => void> = [];
+    let cleanupPromise: Promise<void> | undefined;
+    const closeOwned = async (): Promise<void> => {
+      if (cleanupPromise) return cleanupPromise;
+      cleanupPromise = (async () => {
+        if (page) await page.close().catch(() => undefined);
+        if (browserContext) await browserContext.close().catch(() => undefined);
+        if (browser) await browser.close().catch(() => undefined);
+      })();
+      return cleanupPromise;
+    };
+    const onAbort = (): void => { void closeOwned(); };
+    scope.signal.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      throwIfAborted(scope.signal);
+      await this.assertResolvedHost(base.hostname, context.networkPolicy.allowPrivate, scope.signal);
+      assertBrowserProvider(this.provider);
+      browser = await raceAbortOwned(this.provider.launch({ headless: true }), scope.signal, (value) => value.close());
+      assertBrowser(browser);
+      browserContext = await raceAbortOwned(browser.newContext({ baseURL: action.baseUrl, serviceWorkers: 'block' }), scope.signal, (value) => value.close());
+      assertBrowserContext(browserContext);
+      await raceAbort(this.installRoutes(browserContext, action.routeMocks, base, allowedOrigins, context.networkPolicy.allowPrivate), scope.signal);
+      if (!browserContext.tracing) throw new Error('Browser tracing is unavailable.');
+      await raceAbort(browserContext.tracing.start({ screenshots: true, snapshots: true }), scope.signal);
+      traceStarted = true;
+      page = await raceAbortOwned(browserContext.newPage(), scope.signal, (value) => value.close());
+      assertPage(page);
+      const onRequest = (request: RequestLike): void => {
+        const evidence = requestEvidence(request, base, context.networkPolicy.allowPrivate);
+        if (evidence && requests.length < this.maxRequests) requests.push(evidence);
+      };
+      if (page.on) {
+        page.on('request', onRequest);
+        requestListeners.push(onRequest);
+      }
+      await this.executeSteps(action.steps, page, base, allowedOrigins, requests, scope, context.networkPolicy.allowPrivate);
+      if (wantsEvidence(item, 'browser-screenshot')) {
+        const screenshotPath = await safeArtifactPath(context.evidenceRoot, item.id, 'screenshot.png');
+        await raceAbort(page.screenshot({ path: screenshotPath, timeout: remainingMs(scope.deadline) }), scope.signal);
+        if (await isSafeExistingFile(screenshotPath, context.evidenceRoot)) files.push({ kind: 'screenshot', path: screenshotPath });
+      }
+      result = { ...baseResult(item), status: 'passed', evidence: { requests } };
+    } catch (error) {
+      const category = scope.signal.aborted ? 'environment' : error instanceof BrowserAssertionError ? error.category : 'environment';
+      const status: ActionResult['status'] = scope.signal.aborted || category === 'environment' ? 'not_run' : 'failed';
+      result = { ...baseResult(item), status, category, reason: scope.signal.aborted ? 'Browser action was aborted or timed out.' : error instanceof BrowserAssertionError ? error.message : 'Browser action could not be completed safely.', evidence: { requests } };
+      if (page && !scope.signal.aborted) {
+        try {
+          const screenshotPath = await safeArtifactPath(context.evidenceRoot, item.id, 'screenshot.png');
+          await page.screenshot({ path: screenshotPath, timeout: remainingMs(scope.deadline) });
+          if (await isSafeExistingFile(screenshotPath, context.evidenceRoot)) files.push({ kind: 'screenshot', path: screenshotPath });
+        } catch { /* evidence failures never mask the action result */ }
+      }
+    } finally {
+      for (const listener of requestListeners) page?.off?.('request', listener);
+      if (browserContext?.tracing && traceStarted) {
+        try {
+          const tracePath = await safeArtifactPath(context.evidenceRoot, item.id, 'trace.zip');
+          await browserContext.tracing.stop({ path: tracePath });
+          if (wantsEvidence(item, 'browser-trace') && await isSafeExistingFile(tracePath, context.evidenceRoot)) files.push({ kind: 'trace', path: tracePath });
+        } catch { /* trace shutdown is best effort but always attempted */ }
+      }
+      await closeOwned();
+      scope.dispose();
+    }
+    result.evidence = { ...result.evidence, ...(files.length > 0 ? { files } : {}) };
+    return normalized(result, context);
+  }
+
+  private async assertResolvedHost(hostname: string, allowPrivate: boolean, signal: AbortSignal): Promise<void> {
+    if (!this.resolveHost) return;
+    if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
+      if (!allowPrivate) throw new BrowserEnvironmentError();
+      return;
+    }
+    const addresses = await raceAbort(this.resolveHost(hostname), signal);
+    if (addresses.length === 0 || addresses.some((entry) => !isAllowedNetworkAddress(entry.address, { allowPrivate }))) {
+      throw new BrowserEnvironmentError();
+    }
+  }
+
+  private async installRoutes(
+    browserContext: BrowserContextLike,
+    routeMocks: Extract<TestPlanItem['action'], { kind: 'browser' }>['routeMocks'],
+    base: URL,
+    allowedOrigins: Set<string>,
+    allowPrivate: boolean,
+  ): Promise<void> {
+    const mocks = routeMocks.map((mock) => ({ ...mock, pattern: parsePattern(mock.urlPattern, base, allowedOrigins) }));
+    for (const mock of mocks) {
+      if (mock.body !== undefined && Buffer.byteLength(stringifyCanonicalJson(mock.body), 'utf8') > MAX_ROUTE_BODY_BYTES) throw new Error('Browser route mock body is too large.');
+      validateHeaders(mock.headers);
+    }
+    await browserContext.route('**/*', async (route) => {
+      const request = route.request?.();
+      if (!request) { await route.abort('blockedbyclient'); return; }
+      const requestUrl = parseRequestUrl(request.url());
+      if (requestUrl.origin !== base.origin || !allowedOrigins.has(requestUrl.origin) || !isHostAllowed(requestUrl.hostname, allowPrivate)) {
+        await route.abort('blockedbyclient');
+        return;
+      }
+      const mock = mocks.find((candidate) => (candidate.method === undefined || candidate.method === request.method().toUpperCase()) && matchesPattern(candidate.pattern, requestUrl));
+      if (!mock) { await route.continue(); return; }
+      const body = mock.body === undefined ? undefined : stringifyCanonicalJson(mock.body);
+      await route.fulfill({ status: mock.status, ...(mock.headers ? { headers: mock.headers } : {}), ...(body !== undefined ? { body } : {}) });
+    });
+  }
+
+  private async executeSteps(
+    steps: Extract<TestPlanItem['action'], { kind: 'browser' }>['steps'],
+    page: PageLike,
+    base: URL,
+    allowedOrigins: Set<string>,
+    requests: RequestEvidence[],
+    scope: DeadlineScope,
+    allowPrivate: boolean,
+  ): Promise<void> {
+    for (const step of steps) {
+      throwIfAborted(scope.signal);
+      const timeout = remainingMs(scope.deadline);
+      if (step.op === 'goto') {
+        const target = resolveRelativePath(step.path, base);
+        if (!allowedOrigins.has(target.origin) || !isHostAllowed(target.hostname, allowPrivate)) throw new BrowserEnvironmentError();
+        await raceAbort(page.goto(target.toString(), { timeout, waitUntil: 'domcontentloaded' }), scope.signal);
+        continue;
+      }
+      if (step.op === 'click') { await raceAbort(this.locator(page, step.locator).click({ timeout }), scope.signal); continue; }
+      if (step.op === 'fill') { await raceAbort(this.locator(page, step.locator).fill(step.value, { timeout }), scope.signal); continue; }
+      if (step.op === 'assertVisible') {
+        if (!await raceAbort(this.locator(page, step.locator).isVisible({ timeout }), scope.signal)) throw new BrowserAssertionError('business', 'Browser visibility assertion failed.');
+        continue;
+      }
+      if (step.op === 'assertHidden') {
+        if (!await raceAbort(this.locator(page, step.locator).isHidden({ timeout }), scope.signal)) throw new BrowserAssertionError('business', 'Browser hidden-state assertion failed.');
+        continue;
+      }
+      if (step.op === 'assertText') {
+        const text = await raceAbort(this.locator(page, step.locator).textContent({ timeout }), scope.signal);
+        if (text !== step.value) throw new BrowserAssertionError('business', 'Browser text assertion failed.');
+        continue;
+      }
+      if (step.op === 'assertRequestJson') {
+        const pattern = parsePattern(step.urlPattern, base, allowedOrigins);
+        await this.assertRequestJson(page, pattern, step.path, step.equals, requests, scope, base, allowPrivate);
+      }
+    }
+  }
+
+  private locator(page: PageLike, locator: Extract<TestPlanItem['action'], { kind: 'browser' }>['steps'][number] extends infer S ? S extends { locator: infer L } ? L : never : never): LocatorLike {
+    if (locator.by === 'role' && page.getByRole) return page.getByRole(locator.value, locator.name === undefined ? {} : { name: locator.name });
+    if (locator.by === 'text' && page.getByText) return page.getByText(locator.value);
+    if (locator.by === 'label' && page.getByLabel) return page.getByLabel(locator.value);
+    if (locator.by === 'placeholder' && page.getByPlaceholder) return page.getByPlaceholder(locator.value);
+    if (locator.by === 'testId' && page.getByTestId) return page.getByTestId(locator.value);
+    return page.locator(locator.by === 'css' ? locator.value : `${locator.by}:${locator.value}`);
+  }
+
+  private async assertRequestJson(page: PageLike, pattern: Pattern, path: string, equals: JsonValue, requests: RequestEvidence[], scope: DeadlineScope, base: URL, allowPrivate: boolean): Promise<void> {
+    const assertion = { kind: 'jsonEquals' as const, path, equals };
+    const check = (request: RequestLike): boolean => {
+      const url = parseRequestUrl(request.url());
+      if (url.origin !== base.origin || !isHostAllowed(url.hostname, allowPrivate) || !matchesPattern(pattern, url)) return false;
+      const raw = request.postData?.() ?? null;
+      if (raw === null || Buffer.byteLength(raw, 'utf8') > MAX_REQUEST_BODY_BYTES) return false;
+      try {
+        const parsed = parsePlainJson(raw);
+        return evaluateJsonAssertion(parsed, assertion).passed;
+      } catch { return false; }
+    };
+    const existing = requests.find((entry) => {
+      if (!entry.path || entry.body === undefined || typeof entry.body === 'string') return false;
+      try {
+        const url = new URL(`${base.origin}${entry.path}`);
+        return matchesPattern(pattern, url) && evaluateJsonAssertion(entry.body, assertion).passed;
+      } catch { return false; }
+    });
+    if (existing) { existing.matched = true; return; }
+    if (!page.on) throw new BrowserAssertionError('business', 'Expected browser request was not observed.');
+    await new Promise<void>((resolvePromise, reject) => {
+      let settled = false;
+      const finish = (error?: Error): void => { if (settled) return; settled = true; page.off?.('request', onRequest); clearTimeout(timer); error ? reject(error) : resolvePromise(); };
+      const onRequest = (request: RequestLike): void => {
+        let matched = false;
+        try { matched = check(request); } catch { matched = false; }
+        if (matched) {
+          if (requests.length < this.maxRequests) {
+            const evidence = requestEvidence(request, base, allowPrivate);
+            if (evidence) { evidence.matched = true; requests.push(evidence); }
+          }
+          finish();
+        }
+      };
+      page.on?.('request', onRequest);
+      const timer = setTimeout(() => finish(new BrowserAssertionError('business', 'Expected browser request was not observed.')), remainingMs(scope.deadline));
+      const abort = (): void => finish(new BrowserEnvironmentError());
+      scope.signal.addEventListener('abort', abort, { once: true });
+    });
+  }
+}
+
+class BrowserAssertionError extends Error {
+  constructor(readonly category: 'business' | 'test', message: string) { super(message); }
+}
+class BrowserEnvironmentError extends Error {}
+
+interface DeadlineScope { signal: AbortSignal; deadline: number; dispose(): void; }
+function createDeadline(timeoutMs: number, external?: AbortSignal): DeadlineScope {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new Error('Browser timeout is invalid.');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('Browser action timed out.')), timeoutMs);
+  const onAbort = (): void => controller.abort(external?.reason);
+  if (external) {
+    if (external.aborted) controller.abort(external.reason);
+    else external.addEventListener('abort', onAbort, { once: true });
+  }
+  return { signal: controller.signal, deadline: Date.now() + timeoutMs, dispose: () => { clearTimeout(timer); external?.removeEventListener('abort', onAbort); } };
+}
+function remainingMs(deadline: number): number { return Math.max(1, deadline - Date.now()); }
+async function raceAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) throw new BrowserEnvironmentError();
+  return new Promise<T>((resolvePromise, reject) => {
+    const onAbort = (): void => { signal.removeEventListener('abort', onAbort); reject(new BrowserEnvironmentError()); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    operation.then((value) => { signal.removeEventListener('abort', onAbort); resolvePromise(value); }, (error: unknown) => { signal.removeEventListener('abort', onAbort); reject(error); });
+  });
+}
+function raceAbortOwned<T>(operation: Promise<T>, signal: AbortSignal, dispose: (value: T) => Promise<void>): Promise<T> {
+  if (signal.aborted) {
+    void operation.then((value) => dispose(value).catch(() => undefined), () => undefined);
+    return Promise.reject(new BrowserEnvironmentError());
+  }
+  return new Promise<T>((resolvePromise, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      reject(new BrowserEnvironmentError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    operation.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) { void dispose(value).catch(() => undefined); return; }
+        settled = true;
+        resolvePromise(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        reject(error);
+      },
+    );
+  });
+}
+function throwIfAborted(signal: AbortSignal): void { if (signal.aborted) throw new BrowserEnvironmentError(); }
+function assertBrowserProvider(value: BrowserProvider): void { if (!value || typeof value.launch !== 'function') throw new BrowserEnvironmentError(); }
+function assertBrowser(value: BrowserLike): void { if (!value || typeof value.newContext !== 'function' || typeof value.close !== 'function') throw new BrowserEnvironmentError(); }
+function assertBrowserContext(value: BrowserContextLike): void { if (!value || typeof value.newPage !== 'function' || typeof value.route !== 'function' || typeof value.close !== 'function' || !value.tracing || typeof value.tracing.start !== 'function' || typeof value.tracing.stop !== 'function') throw new BrowserEnvironmentError(); }
+function assertPage(value: PageLike): void { if (!value || typeof value.goto !== 'function' || typeof value.locator !== 'function' || typeof value.screenshot !== 'function' || typeof value.close !== 'function') throw new BrowserEnvironmentError(); }
+
+function parseBaseUrl(value: string): URL { if (!ABSOLUTE_URL.test(value)) throw new Error('Invalid URL.'); const url = new URL(value); if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid URL.'); return url; }
+function parseAllowedOrigins(origins: readonly string[]): Set<string> { if (!Array.isArray(origins) || origins.length === 0) throw new Error('Allowed browser origins are required.'); return new Set(origins.map((origin) => { const parsed = parseBaseUrl(origin); if (parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('Allowed browser origin must not include a path.'); return parsed.origin; })); }
+function parseRequestUrl(value: string): URL { return parseBaseUrl(value); }
+function resolveRelativePath(value: string, base: URL): URL { if (!value.startsWith('/') || value.startsWith('//') || /[\u0000-\u0020\u007f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/u.test(value) || value.split('/').includes('..')) throw new BrowserEnvironmentError(); const url = new URL(value, base); if (url.origin !== base.origin) throw new BrowserEnvironmentError(); return url; }
+function validateBrowserAction(action: Extract<TestPlanItem['action'], { kind: 'browser' }>, base: URL): void { for (const step of action.steps) if (step.op === 'goto') resolveRelativePath(step.path, base); for (const mock of action.routeMocks) { parsePattern(mock.urlPattern, base, new Set([base.origin])); } }
+
+interface Pattern { origin: string; path: string; }
+function parsePattern(raw: string, base: URL, allowedOrigins: Set<string>): Pattern { if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_PATTERN || /[\u0000-\u0020\u007f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/u.test(raw)) throw new BrowserEnvironmentError(); const parsed = raw.startsWith('/') ? new URL(raw, base) : parseBaseUrl(raw); if (parsed.origin !== base.origin || !allowedOrigins.has(parsed.origin) || parsed.hash) throw new BrowserEnvironmentError(); if (parsed.pathname === '/' || parsed.pathname.replaceAll('*', '').split('/').filter(Boolean).length === 0) throw new BrowserEnvironmentError(); return { origin: parsed.origin, path: `${parsed.pathname}${parsed.search}` }; }
+function matchesPattern(pattern: Pattern, url: URL): boolean { if (url.origin !== pattern.origin) return false; const value = `${url.pathname}${url.search}`; const escaped = pattern.path.split('*').map(escapeRegex).join('.*'); return new RegExp(`^${escaped}$`).test(value); }
+function escapeRegex(value: string): string { return value.replace(/[\\^$+?.()|[\]{}]/g, '\\$&'); }
+function validateHeaders(headers: Record<string, string> | undefined): void { if (!headers) return; if (Object.keys(headers).length > MAX_ROUTE_HEADERS) throw new BrowserEnvironmentError(); for (const [name, value] of Object.entries(headers)) if (!HEADER_NAME.test(name) || value.length > MAX_ROUTE_HEADER_VALUE || /[\u0000\r\n]/.test(value)) throw new BrowserEnvironmentError(); }
+function assertNetworkAddress(hostname: string, allowPrivate: boolean): void { if (!isHostAllowed(hostname, allowPrivate)) throw new BrowserEnvironmentError(); }
+function isHostAllowed(hostname: string, allowPrivate: boolean): boolean { if (hostname === 'localhost' || hostname.endsWith('.localhost')) return allowPrivate; if (!hostname.includes(':') && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(hostname)) return true; return isAllowedNetworkAddress(hostname, { allowPrivate }); }
+function requestEvidence(request: RequestLike, base: URL, allowPrivate: boolean): RequestEvidence | undefined { try { const url = parseRequestUrl(request.url()); if (url.origin !== base.origin || !isHostAllowed(url.hostname, allowPrivate)) return undefined; const raw = request.postData?.() ?? undefined; const body = raw !== undefined && Buffer.byteLength(raw, 'utf8') <= MAX_REQUEST_BODY_BYTES ? safeJsonOrText(raw) : '[REDACTED]'; return { method: request.method().toUpperCase(), url: `${url.origin}${url.pathname}`, path: url.pathname, ...(body !== undefined ? { body } : {}) }; } catch { return undefined; } }
+function safeJsonOrText(raw: string): JsonValue | string { try { return parsePlainJson(raw); } catch { return raw.length > 16_384 ? '[REDACTED]' : raw; } }
+function wantsEvidence(item: TestPlanItem, kind: string): boolean { return item.evidence.some((entry) => (typeof entry === 'string' ? entry : entry.kind) === kind); }
+
+async function safeArtifactPath(root: string, id: string, file: string): Promise<string> { const rootPath = resolve(root); try { if ((await lstat(rootPath)).isSymbolicLink()) throw new Error('Evidence root is a symlink.'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } await mkdir(rootPath, { recursive: true }); const rootReal = await realpath(rootPath); const dir = resolve(rootReal, 'browser', id.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 96)); if (!isInside(rootReal, dir)) throw new Error('Evidence path escaped root.'); await mkdir(dir, { recursive: true }); const realDir = await realpath(dir); if (!isInside(rootReal, realDir)) throw new Error('Evidence directory escaped root.'); const target = resolve(realDir, file); if (!isInside(rootReal, target)) throw new Error('Evidence file escaped root.'); try { await lstat(target); throw new Error('Evidence target already exists.'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } return target; }
+function isInside(root: string, candidate: string): boolean { const rel = relative(root, candidate); return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !resolve(candidate).startsWith(`${resolve(root)}${sep}..`)); }
+async function isSafeExistingFile(file: string, root: string): Promise<boolean> { try { const realRoot = await realpath(resolve(root)); const realFile = await realpath(file); if (!isInside(realRoot, realFile)) return false; return (await lstat(realFile)).isFile(); } catch { return false; } }
+
+function baseResult(item: TestPlanItem): Pick<ActionResult, 'id' | 'title' | 'risk'> { return { id: item.id, title: item.title, risk: item.risk.level }; }
+function failure(item: TestPlanItem, status: ActionResult['status'], category: NonNullable<ActionResult['category']>, reason: string): ActionResult { return { ...baseResult(item), status, category, reason, evidence: {} }; }
+function normalized(result: ActionResult, context: ExecutionContext): ActionResult { return normalizeActionResult(result, context.diagnosticEnv) as ActionResult; }
