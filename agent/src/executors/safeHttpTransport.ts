@@ -136,13 +136,14 @@ export class UndiciSafeHttpTransport implements SafeHttpTransport {
           if (redirects >= this.maxRedirects) throw new Error('HTTP redirect limit exceeded.');
           const nextUrl = parseRequestUrl(new URL(location, currentUrl).toString());
           assertAllowedOrigin(nextUrl, allowedOrigins);
+          const willSwitchToGet = response.statusCode === 303
+            || ((response.statusCode === 301 || response.statusCode === 302) && method === 'POST');
           if (nextUrl.origin !== currentUrl.origin) {
-            const preservesBody = (response.statusCode === 307 || response.statusCode === 308)
-              && body !== undefined && method !== 'GET' && method !== 'HEAD';
+            const preservesBody = body !== undefined && !willSwitchToGet && method !== 'GET' && method !== 'HEAD';
             headers = retainCrossOriginHeaders(headers, preservesBody);
           }
           redirects += 1;
-          if (response.statusCode === 303 || ((response.statusCode === 301 || response.statusCode === 302) && method === 'POST')) {
+          if (willSwitchToGet) {
             method = 'GET';
             body = undefined;
             headers = stripEntityHeaders(headers);

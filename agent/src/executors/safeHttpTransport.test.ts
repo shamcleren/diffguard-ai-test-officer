@@ -114,6 +114,49 @@ test('cross-origin redirects retain content type only when 307 preserves the req
   }
 });
 
+test('301 and 302 preserve entity metadata for PUT and PATCH but switch POST to GET', async () => {
+  const received: Array<{ method?: string; contentType?: string; custom?: string; body: string }> = [];
+  const target = await listen((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    request.on('end', () => {
+      received.push({
+        method: request.method,
+        contentType: request.headers['content-type'],
+        custom: request.headers['x-custom'] as string | undefined,
+        body: Buffer.concat(chunks).toString('utf8'),
+      });
+      response.setHeader('content-type', 'application/json');
+      response.end('{}');
+    });
+  });
+  const redirect = await listen((request, response) => {
+    response.statusCode = request.url === '/put' ? 301 : 302;
+    response.setHeader('location', `http://entity-target.test:${target.port}/target`);
+    response.end();
+  });
+  const transport = new UndiciSafeHttpTransport({ resolve: async () => [{ address: '127.0.0.1', family: 4 }] });
+  const allowedOrigins = [`http://entity-start.test:${redirect.port}`, `http://entity-target.test:${target.port}`];
+  try {
+    for (const [path, method] of [['/put', 'PUT'], ['/patch', 'PATCH'], ['/post', 'POST']] as const) {
+      await transport.request({
+        method, url: `http://entity-start.test:${redirect.port}${path}`,
+        headers: { 'content-type': 'application/json', 'x-custom': 'drop' }, body: '{}',
+        allowedOrigins, networkPolicy: { allowPrivate: true }, timeoutMs: 1_000,
+      });
+    }
+    assert.deepEqual(received, [
+      { method: 'PUT', contentType: 'application/json', custom: undefined, body: '{}' },
+      { method: 'PATCH', contentType: 'application/json', custom: undefined, body: '{}' },
+      { method: 'GET', contentType: undefined, custom: undefined, body: '' },
+    ]);
+  } finally {
+    await transport.close();
+    await close(redirect.server);
+    await close(target.server);
+  }
+});
+
 test('safe HTTP transport applies one authoritative timeout across DNS and all hops', async () => {
   let releaseDns: (() => void) | undefined;
   const transport = new UndiciSafeHttpTransport({
