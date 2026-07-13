@@ -15,7 +15,7 @@ import { bundleEvidence } from '../reporters/evidenceBundler.js';
 import { generateHtmlReport, generateReport } from '../reporters/reportGenerator.js';
 import { loadLlmConfig } from '../llm/config.js';
 import { createJsonLlmClient } from '../llm/factory.js';
-import { evaluateQualityGate, type QualityGateInput } from './qualityGate.js';
+import { evaluateQualityGate } from './qualityGate.js';
 import { WorkspaceManager, type WorkspaceHandle } from '../workspace/workspaceManager.js';
 import { createCommandRunner } from '../workspace/commandRunner.js';
 import { loadRuntimeConfig } from '../runtime/runtimeConfig.js';
@@ -35,7 +35,7 @@ import {
 import { GitWorktreeExecutionSandboxProvider } from '../executors/executionSandbox.js';
 import { HttpActionRunner } from '../executors/httpActionRunner.js';
 import { MockActionRunner } from '../executors/mockActionRunner.js';
-import { RunnerRegistry, type ActionRunner, type ExecutionContext } from '../executors/runnerRegistry.js';
+import { RunnerRegistry, type ExecutionContext } from '../executors/runnerRegistry.js';
 import { UndiciSafeHttpTransport } from '../executors/safeHttpTransport.js';
 import type { ActionResult } from '../executors/actionResult.js';
 import { generateJUnit } from '../reporters/junitReporter.js';
@@ -160,7 +160,7 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
     const materialized = await (dependencies.materializeArtifacts ?? materializeArtifacts)(validated.generatedArtifacts, workspace);
     const evidenceRoot = join(outDir, 'artifacts');
     await mkdir(evidenceRoot, { recursive: true });
-    const executionContext = createExecutionContext(workspace, evidenceRoot, allowedOrigins, input);
+    const executionContext = createExecutionContext(workspace, evidenceRoot, allowedOrigins);
     const results = input.mode === 'dry-run'
       ? validated.items.map((item) => dryRunActionResult(item))
       : await executeGenericItems(validated.items, executionContext, dependencies);
@@ -285,7 +285,7 @@ function trustedEnvResolver(): TrustedEnvResolver {
   return { resolve: async (keys) => Object.fromEntries(keys.map((key) => [key, process.env[key] ?? ''])) };
 }
 
-function createExecutionContext(workspace: WorkspaceHandle, evidenceRoot: string, allowedOrigins: readonly string[], input: WorkflowInput): ExecutionContext {
+function createExecutionContext(workspace: WorkspaceHandle, evidenceRoot: string, allowedOrigins: readonly string[]): ExecutionContext {
   return {
     workspace,
     evidenceRoot,
