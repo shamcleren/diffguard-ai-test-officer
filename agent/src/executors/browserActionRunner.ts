@@ -121,7 +121,12 @@ export class BrowserActionRunner implements ActionRunner {
       return normalized(failure(item, 'not_run', 'environment', 'Browser action URL or policy is not allowed.'), context);
     }
 
-    const scope = createDeadline(item.timeoutMs, context.signal);
+    let scope: DeadlineScope;
+    try {
+      scope = createDeadline(item.timeoutMs, context.signal);
+    } catch {
+      return normalized(failure(item, 'not_run', 'environment', 'Browser timeout is invalid.'), context);
+    }
     let provider: BrowserProvider;
     try {
       provider = context.browser === undefined ? this.provider : providerFromUnknown(context.browser);
