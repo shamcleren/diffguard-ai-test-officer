@@ -235,18 +235,22 @@ export class BrowserActionRunner implements ActionRunner {
       validateHeaders(mock.headers);
     }
     await browserContext.route('**/*', async (route) => {
-      const request = route.request?.();
-      if (!request) { await route.abort('blockedbyclient'); return; }
-      const requestUrl = parseRequestUrl(request.url());
-      if (requestUrl.origin !== base.origin || !allowedOrigins.has(requestUrl.origin) || !isHostAllowed(requestUrl.hostname, allowPrivate)) {
-        await route.abort('blockedbyclient');
-        return;
+      try {
+        const request = route.request?.();
+        if (!request) { await route.abort('blockedbyclient'); return; }
+        const requestUrl = parseRequestUrl(request.url());
+        if (requestUrl.origin !== base.origin || !allowedOrigins.has(requestUrl.origin) || !isHostAllowed(requestUrl.hostname, allowPrivate)) {
+          await route.abort('blockedbyclient');
+          return;
+        }
+        const mock = mocks.find((candidate) => (candidate.method === undefined || candidate.method === request.method().toUpperCase()) && matchesPattern(candidate.pattern, requestUrl));
+        if (!mock) { await route.continue(); return; }
+        const body = mock.body === undefined ? undefined : stringifyCanonicalJson(mock.body);
+        const headers = body === undefined ? mock.headers : { ...(mock.headers ?? {}), ...(Object.keys(mock.headers ?? {}).some((name) => name.toLowerCase() === 'content-type') ? {} : { 'content-type': 'application/json' }) };
+        await route.fulfill({ status: mock.status, ...(headers ? { headers } : {}), ...(body !== undefined ? { body } : {}) });
+      } catch {
+        await route.abort('blockedbyclient').catch(() => undefined);
       }
-      const mock = mocks.find((candidate) => (candidate.method === undefined || candidate.method === request.method().toUpperCase()) && matchesPattern(candidate.pattern, requestUrl));
-      if (!mock) { await route.continue(); return; }
-      const body = mock.body === undefined ? undefined : stringifyCanonicalJson(mock.body);
-      const headers = body === undefined ? mock.headers : { ...(mock.headers ?? {}), ...(Object.keys(mock.headers ?? {}).some((name) => name.toLowerCase() === 'content-type') ? {} : { 'content-type': 'application/json' }) };
-      await route.fulfill({ status: mock.status, ...(headers ? { headers } : {}), ...(body !== undefined ? { body } : {}) });
     });
   }
 
