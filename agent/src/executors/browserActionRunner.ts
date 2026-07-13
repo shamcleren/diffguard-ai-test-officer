@@ -151,8 +151,8 @@ export class BrowserActionRunner implements ActionRunner {
       assertBrowserContext(browserContext);
       await raceAbort(this.installRoutes(browserContext, action.routeMocks, base, allowedOrigins, context.networkPolicy.allowPrivate), scope.signal);
       if (!browserContext.tracing) throw new Error('Browser tracing is unavailable.');
-      await raceAbort(browserContext.tracing.start({ screenshots: true, snapshots: true }), scope.signal);
       traceStarted = true;
+      await raceAbort(browserContext.tracing.start({ screenshots: true, snapshots: true }), scope.signal);
       page = await raceAbortOwned(browserContext.newPage(), scope.signal, (value) => value.close());
       assertPage(page);
       const onRequest = (request: RequestLike): void => {
@@ -308,7 +308,9 @@ export class BrowserActionRunner implements ActionRunner {
     if (!page.on) throw new BrowserAssertionError('business', 'Expected browser request was not observed.');
     await new Promise<void>((resolvePromise, reject) => {
       let settled = false;
-      const finish = (error?: Error): void => { if (settled) return; settled = true; page.off?.('request', onRequest); clearTimeout(timer); error ? reject(error) : resolvePromise(); };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let abortListener: (() => void) | undefined;
+      const finish = (error?: Error): void => { if (settled) return; settled = true; page.off?.('request', onRequest); if (timer) clearTimeout(timer); if (abortListener) scope.signal.removeEventListener('abort', abortListener); error ? reject(error) : resolvePromise(); };
       const onRequest = (request: RequestLike): void => {
         let matched = false;
         try { matched = check(request); } catch { matched = false; }
@@ -321,9 +323,9 @@ export class BrowserActionRunner implements ActionRunner {
         }
       };
       page.on?.('request', onRequest);
-      const timer = setTimeout(() => finish(new BrowserAssertionError('business', 'Expected browser request was not observed.')), remainingMs(scope.deadline));
-      const abort = (): void => finish(new BrowserEnvironmentError());
-      scope.signal.addEventListener('abort', abort, { once: true });
+      timer = setTimeout(() => finish(new BrowserAssertionError('business', 'Expected browser request was not observed.')), remainingMs(scope.deadline));
+      abortListener = (): void => finish(new BrowserEnvironmentError());
+      scope.signal.addEventListener('abort', abortListener, { once: true });
     });
   }
 }
