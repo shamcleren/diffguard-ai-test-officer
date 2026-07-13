@@ -1,4 +1,4 @@
-import type { TestPlanItem } from '../planners/testPlan.js';
+import type { CommandSpec, TestPlanItem } from '../planners/testPlan.js';
 import type { WorkspaceHandle } from '../workspace/workspaceManager.js';
 import { normalizeActionResult, type ActionResult } from './actionResult.js';
 import type { ExecutionSandboxProvider } from './executionSandbox.js';
@@ -18,6 +18,14 @@ export interface ExecutionContext {
   commandExecutor?: SandboxedCommandExecutor;
   httpTransport?: SafeHttpTransport;
   browser?: unknown;
+  browserService?: BrowserService;
+}
+
+export interface BrowserService {
+  start(command: CommandSpec, options: { signal: AbortSignal; timeoutMs: number; baseUrl: string }): Promise<{
+    waitForReady(): Promise<void>;
+    stop(): Promise<void>;
+  }>;
 }
 
 export interface ActionRunner {

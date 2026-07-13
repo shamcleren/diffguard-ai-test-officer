@@ -12,6 +12,7 @@ export const ACTION_RESULT_LIMITS = Object.freeze({
   files: 128,
   headers: 64,
   args: 128,
+  console: 128,
 });
 
 export type ActionStatus = 'passed' | 'failed' | 'skipped' | 'not_run';
@@ -59,6 +60,11 @@ export interface RequestEvidence {
   matched?: boolean;
 }
 
+export interface ConsoleEvidence {
+  level: string;
+  text: string;
+}
+
 export interface FileEvidence {
   kind: 'screenshot' | 'trace' | 'video' | 'report' | 'generated';
   path: string;
@@ -68,6 +74,7 @@ export interface ActionEvidence {
   processes?: ProcessEvidence[];
   http?: HttpEvidence[];
   requests?: RequestEvidence[];
+  console?: ConsoleEvidence[];
   files?: FileEvidence[];
 }
 
@@ -171,6 +178,12 @@ function normalizeEvidence(
         ...(entry.matched !== undefined ? { matched: Boolean(entry.matched) } : {}),
       })),
     } : {}),
+    ...(evidence.console ? {
+      console: evidence.console.slice(0, ACTION_RESULT_LIMITS.console).map((entry) => ({
+        level: boundedText(entry.level, 32, sanitize),
+        text: boundedUtf8Tail(redactDiagnosticText(sanitize(entry.text)), ACTION_RESULT_LIMITS.textBytes),
+      })),
+    } : {}),
     ...(evidence.files ? {
       files: evidence.files.slice(0, ACTION_RESULT_LIMITS.files).map((entry) => ({
         kind: entry.kind,
@@ -178,6 +191,10 @@ function normalizeEvidence(
       })),
     } : {}),
   };
+}
+
+function redactDiagnosticText(value: string): string {
+  return value.replace(/((?:authorization|cookie|token|api[-_]?key|apikey|secret|password|credential|session)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]');
 }
 
 function normalizeRun(run: ActionRun, sanitize: (value: unknown) => string): ActionRun {

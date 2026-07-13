@@ -6,7 +6,7 @@ import type { JsonValue, TestPlanItem } from '../planners/testPlan.js';
 import { stringifyCanonicalJson } from '../runtime/canonicalJson.js';
 import { normalizeActionResult, type ActionResult, type FileEvidence, type RequestEvidence } from './actionResult.js';
 import { evaluateJsonAssertion, parsePlainJson } from './jsonAssertions.js';
-import type { ActionRunner, ExecutionContext } from './runnerRegistry.js';
+import type { ActionRunner, BrowserService, ExecutionContext } from './runnerRegistry.js';
 import { isAllowedNetworkAddress } from './safeHttpTransport.js';
 
 const MAX_REQUESTS = 128;
@@ -27,7 +27,7 @@ export interface BrowserProvider {
 }
 
 export interface BrowserLike {
-  newContext(options: { baseURL: string; serviceWorkers: 'block' }): Promise<BrowserContextLike>;
+  newContext(options: { baseURL: string; serviceWorkers: 'block'; recordVideo?: { dir: string } }): Promise<BrowserContextLike>;
   close(): Promise<void>;
 }
 
@@ -52,9 +52,23 @@ export interface PageLike {
   getByPlaceholder?(text: string): LocatorLike;
   getByTestId?(testId: string): LocatorLike;
   screenshot(options: { path: string; timeout?: number; fullPage?: boolean }): Promise<unknown>;
-  on?(event: 'request', listener: (request: RequestLike) => void): void;
-  off?(event: 'request', listener: (request: RequestLike) => void): void;
+  on?(event: 'request' | 'console' | 'pageerror', listener: PageEventListener): void;
+  off?(event: 'request' | 'console' | 'pageerror', listener: PageEventListener): void;
+  video?(): VideoLike | undefined;
   close(): Promise<void>;
+}
+
+export type PageEventListener = (value: RequestLike | ConsoleLike | PageErrorLike) => void;
+
+export interface VideoLike {
+  path(): Promise<string>;
+}
+export interface ConsoleLike {
+  type(): string;
+  text(): string;
+}
+export interface PageErrorLike {
+  message: string;
 }
 
 export interface LocatorLike {
@@ -106,8 +120,6 @@ export class BrowserActionRunner implements ActionRunner {
   async run(item: TestPlanItem, context: ExecutionContext): Promise<ActionResult> {
     if (item.action.kind !== 'browser') throw new Error('BrowserActionRunner received a non-browser action.');
     const action = item.action;
-    if (action.start) return normalized(failure(item, 'not_run', 'environment', 'Browser start commands are disabled.'), context);
-
     let base: URL;
     let allowedOrigins: Set<string>;
     try {
@@ -137,11 +149,16 @@ export class BrowserActionRunner implements ActionRunner {
     let browserContext: BrowserContextLike | undefined;
     let page: PageLike | undefined;
     let traceStarted = false;
-    let result: ActionResult;
+    let result: ActionResult = failure(item, 'not_run', 'environment', 'Browser action could not be completed safely.');
     const files: FileEvidence[] = [];
     const requests: RequestEvidence[] = [];
-    const requestListeners: Array<(request: RequestLike) => void> = [];
+    const consoleEvidence: Array<{ level: string; text: string }> = [];
+    const requestListeners: Array<{ event: 'request' | 'console' | 'pageerror'; listener: (value: RequestLike | ConsoleLike | PageErrorLike) => void }> = [];
     let collectRequests = true;
+    let collectDiagnostics = true;
+    let videoDir: string | undefined;
+    let video: VideoLike | undefined;
+    let service: Awaited<ReturnType<BrowserService['start']>> | undefined;
     let cleanupPromise: Promise<void> | undefined;
     const closeOwned = async (): Promise<void> => {
       if (cleanupPromise) return cleanupPromise;
@@ -162,9 +179,17 @@ export class BrowserActionRunner implements ActionRunner {
       throwIfAborted(scope.signal);
       await this.assertResolvedHost(base.hostname, context.networkPolicy.allowPrivate, scope.signal, this.resolveHost);
       assertBrowserProvider(provider);
+      if (action.start) {
+        if (!context.browserService) throw new BrowserEnvironmentError();
+        assertBrowserService(context.browserService);
+        service = await raceAbortOwned(context.browserService.start(action.start, { signal: scope.signal, timeoutMs: item.timeoutMs, baseUrl: action.baseUrl }), scope.signal, (value) => value.stop());
+        await raceAbort(service.waitForReady(), scope.signal);
+      }
+      const videoPath = await safeArtifactPath(context.evidenceRoot, item.id, 'video-placeholder.webm');
+      videoDir = dirname(videoPath);
       browser = await raceAbortOwned(provider.launch({ headless: true }), scope.signal, (value) => value.close());
       assertBrowser(browser);
-      browserContext = await raceAbortOwned(browser.newContext({ baseURL: action.baseUrl, serviceWorkers: 'block' }), scope.signal, (value) => value.close());
+      browserContext = await raceAbortOwned(browser.newContext({ baseURL: action.baseUrl, serviceWorkers: 'block', recordVideo: { dir: videoDir } }), scope.signal, (value) => value.close());
       assertBrowserContext(browserContext);
       await raceAbort(this.installRoutes(browserContext, action.routeMocks, base, allowedOrigins, context.networkPolicy.allowPrivate, scope.signal, this.resolveHost), scope.signal);
       if (!browserContext.tracing) throw new Error('Browser tracing is unavailable.');
@@ -172,14 +197,26 @@ export class BrowserActionRunner implements ActionRunner {
       await raceAbort(browserContext.tracing.start({ screenshots: true, snapshots: true }), scope.signal);
       page = await raceAbortOwned(browserContext.newPage(), scope.signal, (value) => value.close());
       assertPage(page);
+      video = page.video?.();
       const onRequest = (request: RequestLike): void => {
         if (!collectRequests) return;
         const evidence = requestEvidence(request, base, context.networkPolicy.allowPrivate);
         if (evidence && requests.length < this.maxRequests) requests.push(evidence);
       };
       if (page.on) {
-        page.on('request', onRequest);
-        requestListeners.push(onRequest);
+        page.on('request', onRequest as PageEventListener);
+        requestListeners.push({ event: 'request', listener: onRequest as PageEventListener });
+        const onConsole = (entry: ConsoleLike | RequestLike | PageErrorLike): void => {
+          if (!collectDiagnostics || !isConsoleLike(entry) || consoleEvidence.length >= 128) return;
+          consoleEvidence.push({ level: entry.type(), text: boundConsoleText(entry.text()) });
+        };
+        const onPageError = (entry: ConsoleLike | RequestLike | PageErrorLike): void => {
+          if (!collectDiagnostics || !isPageErrorLike(entry) || consoleEvidence.length >= 128) return;
+          consoleEvidence.push({ level: 'pageerror', text: boundConsoleText(entry.message) });
+        };
+        page.on('console', onConsole);
+        page.on('pageerror', onPageError);
+        requestListeners.push({ event: 'console', listener: onConsole as PageEventListener }, { event: 'pageerror', listener: onPageError as PageEventListener });
       }
       await this.executeSteps(action.steps, page, base, allowedOrigins, requests, scope, context.networkPolicy.allowPrivate, this.resolveHost);
       if (wantsEvidence(item, 'browser-screenshot')) {
@@ -188,11 +225,11 @@ export class BrowserActionRunner implements ActionRunner {
         if (await isBoundedEvidenceFile(screenshotPath, context.evidenceRoot)) files.push({ kind: 'screenshot', path: screenshotPath });
         else await removeEvidenceFile(screenshotPath, context.evidenceRoot);
       }
-      result = { ...baseResult(item), status: 'passed', evidence: { requests } };
+      result = { ...baseResult(item), status: 'passed', evidence: { requests, ...(consoleEvidence.length > 0 ? { console: consoleEvidence } : {}) } };
     } catch (error) {
       const category = scope.signal.aborted ? 'environment' : error instanceof BrowserAssertionError ? error.category : 'environment';
       const status: ActionResult['status'] = scope.signal.aborted || category === 'environment' ? 'not_run' : 'failed';
-      result = { ...baseResult(item), status, category, reason: scope.signal.aborted ? 'Browser action was aborted or timed out.' : error instanceof BrowserAssertionError ? error.message : 'Browser action could not be completed safely.', evidence: { requests } };
+      result = { ...baseResult(item), status, category, reason: scope.signal.aborted ? 'Browser action was aborted or timed out.' : error instanceof BrowserAssertionError ? error.message : 'Browser action could not be completed safely.', evidence: { requests, ...(consoleEvidence.length > 0 ? { console: consoleEvidence } : {}) } };
       if (page && !scope.signal.aborted) {
         try {
           const screenshotPath = await safeArtifactPath(context.evidenceRoot, item.id, 'screenshot.png');
@@ -203,7 +240,8 @@ export class BrowserActionRunner implements ActionRunner {
       }
     } finally {
       collectRequests = false;
-      for (const listener of requestListeners) page?.off?.('request', listener);
+      collectDiagnostics = false;
+      for (const { event, listener } of requestListeners) page?.off?.(event, listener);
       if (browserContext?.tracing && traceStarted) {
         try {
           const tracePath = await safeArtifactPath(context.evidenceRoot, item.id, 'trace.zip');
@@ -213,6 +251,14 @@ export class BrowserActionRunner implements ActionRunner {
         } catch { /* trace shutdown is best effort but always attempted */ }
       }
       await closeOwned();
+      if (video) {
+        try {
+          const path = await video.path();
+          if (result.status === 'failed' && await isBoundedEvidenceFile(path, context.evidenceRoot)) files.push({ kind: 'video', path });
+          else await removeEvidenceFile(path, context.evidenceRoot);
+        } catch { /* video is optional evidence */ }
+      }
+      if (service) await settleCleanup(service.stop(), 5_000);
       scope.dispose();
     }
     result.evidence = { ...result.evidence, ...(files.length > 0 ? { files } : {}) };
@@ -342,7 +388,7 @@ export class BrowserActionRunner implements ActionRunner {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let abortListener: (() => void) | undefined;
-      const finish = (error?: Error): void => { if (settled) return; settled = true; page.off?.('request', onRequest); if (timer) clearTimeout(timer); if (abortListener) scope.signal.removeEventListener('abort', abortListener); error ? reject(error) : resolvePromise(); };
+      const finish = (error?: Error): void => { if (settled) return; settled = true; page.off?.('request', onRequest as PageEventListener); if (timer) clearTimeout(timer); if (abortListener) scope.signal.removeEventListener('abort', abortListener); error ? reject(error) : resolvePromise(); };
       const onRequest = async (request: RequestLike): Promise<void> => {
         let matched = false;
         try { matched = await check(request); } catch { matched = false; }
@@ -354,7 +400,7 @@ export class BrowserActionRunner implements ActionRunner {
           finish();
         }
       };
-      page.on?.('request', onRequest);
+      page.on?.('request', onRequest as PageEventListener);
       timer = setTimeout(() => finish(new BrowserAssertionError('business', 'Expected browser request was not observed.')), remainingMs(scope.deadline));
       abortListener = (): void => finish(new BrowserEnvironmentError());
       scope.signal.addEventListener('abort', abortListener, { once: true });
@@ -420,6 +466,7 @@ function raceAbortOwned<T>(operation: Promise<T>, signal: AbortSignal, dispose: 
 }
 function throwIfAborted(signal: AbortSignal): void { if (signal.aborted) throw new BrowserEnvironmentError(); }
 function assertBrowserProvider(value: BrowserProvider): void { if (!value || typeof value.launch !== 'function') throw new BrowserEnvironmentError(); }
+function assertBrowserService(value: BrowserService): void { if (!value || typeof value.start !== 'function') throw new BrowserEnvironmentError(); }
 function providerFromUnknown(value: unknown): BrowserProvider { if (!value || typeof value !== 'object' || typeof (value as { launch?: unknown }).launch !== 'function') throw new BrowserEnvironmentError(); return value as BrowserProvider; }
 function assertBrowser(value: BrowserLike): void { if (!value || typeof value.newContext !== 'function' || typeof value.close !== 'function') throw new BrowserEnvironmentError(); }
 function assertBrowserContext(value: BrowserContextLike): void { if (!value || typeof value.newPage !== 'function' || typeof value.route !== 'function' || typeof value.close !== 'function' || !value.tracing || typeof value.tracing.start !== 'function' || typeof value.tracing.stop !== 'function') throw new BrowserEnvironmentError(); }
@@ -440,6 +487,10 @@ function assertNetworkAddress(hostname: string, allowPrivate: boolean): void { i
 function stripIpv6Brackets(hostname: string): string { return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname; }
 function isHostAllowed(hostname: string, allowPrivate: boolean): boolean { if (hostname === 'localhost' || hostname.endsWith('.localhost')) return allowPrivate; const address = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname; if (!address.includes(':') && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(address)) return true; return isAllowedNetworkAddress(address, { allowPrivate }); }
 function requestEvidence(request: RequestLike, base: URL, allowPrivate: boolean): RequestEvidence | undefined { try { const url = parseRequestUrl(request.url()); if (url.origin !== base.origin || !isHostAllowed(url.hostname, allowPrivate)) return undefined; const raw = request.postData?.() ?? undefined; const body = raw !== undefined && Buffer.byteLength(raw, 'utf8') <= MAX_REQUEST_BODY_BYTES ? safeJsonOrText(raw) : '[REDACTED]'; return { method: request.method().toUpperCase(), url: `${url.origin}${url.pathname}`, path: url.pathname, ...(body !== undefined ? { body } : {}) }; } catch { return undefined; } }
+function isConsoleLike(value: RequestLike | ConsoleLike | PageErrorLike): value is ConsoleLike { return typeof (value as ConsoleLike).type === 'function' && typeof (value as ConsoleLike).text === 'function'; }
+function isPageErrorLike(value: RequestLike | ConsoleLike | PageErrorLike): value is PageErrorLike { return typeof (value as PageErrorLike).message === 'string'; }
+function boundConsoleText(value: string): string { return Buffer.byteLength(value, 'utf8') <= 16_384 ? value : Buffer.from(value, 'utf8').subarray(0, 16_384).toString('utf8'); }
+function settleCleanup(operation: Promise<void>, timeoutMs: number): Promise<void> { return new Promise((resolvePromise) => { let settled = false; const finish = (): void => { if (settled) return; settled = true; clearTimeout(timer); resolvePromise(); }; const timer = setTimeout(finish, Math.max(1, timeoutMs)); operation.then(finish, finish); }); }
 function safeJsonOrText(raw: string): JsonValue | string { try { return parsePlainJson(raw); } catch { return '[REDACTED]'; } }
 function wantsEvidence(item: TestPlanItem, kind: string): boolean { return item.evidence.some((entry) => (typeof entry === 'string' ? entry : entry.kind) === kind); }
 

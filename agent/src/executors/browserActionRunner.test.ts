@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { access, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestPlanItem } from '../planners/testPlan.js';
@@ -126,6 +126,59 @@ test('browser runner fails closed for start commands without a bounded service l
   assert.equal(fake.browser.closed, false);
 });
 
+test('browser runner records bounded video only after a failed action and deletes it on pass', async () => {
+  const failed = new FakeBrowser({ video: true });
+  const failedRoot = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(failedRoot, { recursive: true });
+  const failedResult = await new BrowserActionRunner({ provider: failed.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({
+    evidence: ['browser-screenshot'], steps: [{ op: 'assertText', locator: { by: 'text', value: 'Result' }, value: 'wrong' }],
+  }), context(failedRoot));
+  assert.equal(failedResult.status, 'failed');
+  assert.ok(failedResult.evidence.files?.some((entry) => entry.kind === 'video'));
+  assert.ok(failed.videoPath);
+  await access(failed.videoPath as string);
+
+  const passed = new FakeBrowser({ video: true });
+  const passedRoot = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(passedRoot, { recursive: true });
+  const passedResult = await new BrowserActionRunner({ provider: passed.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({}), context(passedRoot));
+  assert.equal(passedResult.status, 'passed');
+  assert.ok(passed.videoPath);
+  await assert.rejects(access(passed.videoPath as string));
+  assert.equal(Boolean(passedResult.evidence.files?.some((entry) => entry.kind === 'video')), false);
+});
+
+test('browser runner bounds and redacts console and pageerror evidence', async () => {
+  const fake = new FakeBrowser();
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({}), context(root));
+  assert.equal(result.status, 'passed');
+  const consoleEvidence = result.evidence.console ?? [];
+  assert.equal(consoleEvidence.length, 2);
+  assert.ok(consoleEvidence.some((entry) => entry.text.includes('[REDACTED]')));
+  assert.ok(consoleEvidence.every((entry) => entry.text.length <= 16_384));
+});
+
+test('browser runner starts and stops a bounded service lifecycle through the explicit seam', async () => {
+  const fake = new FakeBrowser();
+  const calls: string[] = [];
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({
+    start: { bin: 'node', args: ['server.js'], cwd: '.', envKeys: [] },
+  }), {
+    ...context(root), browserService: {
+      start: async (_command, options) => {
+        calls.push(`start:${options.baseUrl}`);
+        return { waitForReady: async () => { calls.push('ready'); }, stop: async () => { calls.push('stop'); } };
+      },
+    },
+  });
+  assert.equal(result.status, 'passed');
+  assert.deepEqual(calls, ['start:http://example.test', 'ready', 'stop']);
+});
+
 function browserItem(overrides: Partial<Extract<TestPlanItem['action'], { kind: 'browser' }>> & { timeoutMs?: number; evidence?: TestPlanItem['evidence'] } = {}): TestPlanItem {
   const { timeoutMs, evidence, ...action } = overrides;
   return {
@@ -156,11 +209,14 @@ function fakeWorkspace(generatedDir: string): WorkspaceHandle {
 class FakeBrowser {
   readonly page = new FakePage();
   readonly context = new FakeContext(this.page);
-  readonly browser = { closed: false, newContext: async () => this.context, close: async () => { this.browser.closed = true; } };
+  videoPath?: string;
+  readonly browser = { closed: false, newContext: async (options: { baseURL: string; serviceWorkers: 'block'; recordVideo?: { dir: string } }) => { if (options.recordVideo) this.context.enableVideo(options.recordVideo.dir, (path) => { this.videoPath = path; }); return this.context; }, close: async () => { this.browser.closed = true; } };
   readonly provider: BrowserProvider = { launch: async () => this.browser };
 
-  constructor(options: { blockGoto?: boolean } = {}) {
+  constructor(options: { blockGoto?: boolean; video?: boolean } = {}) {
     this.page.blockGoto = options.blockGoto ?? false;
+    this.page.emitConsole = true;
+    void options.video;
   }
 }
 
@@ -178,7 +234,9 @@ class FakeContext {
   readonly tracing = new FakeTracing();
   readonly routes: string[] = [];
   closed = false;
+  private videoPath?: string;
   constructor(readonly page: FakePage) {}
+  enableVideo(dir: string, setPath: (path: string) => void): void { this.videoPath = join(dir, 'fake-video.webm'); this.page.videoHandle = { path: async () => { await writeFile(this.videoPath as string, 'video'); setPath(this.videoPath as string); return this.videoPath as string; } }; }
   async newPage(): Promise<FakePage> { return this.page; }
   async route(pattern: string, handler: (route: RouteLike) => Promise<void>): Promise<void> {
     this.routes.push(pattern);
@@ -191,10 +249,16 @@ class FakePage {
   blockGoto = false;
   closed = false;
   calls: Array<[string, ...unknown[]]> = [];
+  videoHandle?: { path(): Promise<string> };
+  emitConsole = false;
   private readonly listeners = new Map<string, Set<(value: unknown) => void>>();
   async goto(url: string): Promise<void> {
     if (this.blockGoto) await new Promise<void>(() => undefined);
     this.calls.push(['goto', url]);
+    if (this.emitConsole) {
+      this.emit('console', { type: () => 'log', text: () => 'token=console-secret' });
+      this.emit('pageerror', { message: 'page failed password=page-secret' });
+    }
   }
   locator(kind: string, value: string): FakeLocator {
     return new FakeLocator(this, kind, value);
@@ -206,6 +270,7 @@ class FakePage {
   off(event: string, listener: (value: unknown) => void): void { this.listeners.get(event)?.delete(listener); }
   emit(event: string, value: unknown): void { for (const listener of this.listeners.get(event) ?? []) listener(value); }
   async screenshot(options: { path?: string }): Promise<void> { if (options.path) await writeFile(options.path, 'png'); }
+  video(): { path(): Promise<string> } | undefined { return this.videoHandle; }
   async close(): Promise<void> { this.closed = true; }
 }
 
