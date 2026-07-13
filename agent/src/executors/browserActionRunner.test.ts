@@ -10,7 +10,7 @@ test('browser runner executes ordered locator steps, captures request evidence, 
   const fake = new FakeBrowser();
   const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   await mkdir(root, { recursive: true });
-  const runner = new BrowserActionRunner({ provider: fake.provider });
+  const runner = new BrowserActionRunner();
   const item = browserItem({
     evidence: ['browser-request', 'browser-screenshot', 'browser-trace'],
     steps: [
@@ -22,7 +22,7 @@ test('browser runner executes ordered locator steps, captures request evidence, 
       { op: 'assertRequestJson', urlPattern: 'http://example.test/api/search', path: '/q', equals: 'hello' },
     ],
   });
-  const result = await runner.run(item, context(root));
+  const result = await runner.run(item, context(root, undefined, fake.provider));
   assert.equal(result.status, 'passed');
   assert.equal(result.category, undefined);
   assert.equal(fake.browser.closed, true);
@@ -91,10 +91,10 @@ function browserItem(overrides: Partial<Extract<TestPlanItem['action'], { kind: 
   } as TestPlanItem;
 }
 
-function context(evidenceRoot: string, signal?: AbortSignal) {
+function context(evidenceRoot: string, signal?: AbortSignal, browser?: BrowserProvider) {
   return {
     workspace: fakeWorkspace(evidenceRoot), evidenceRoot, allowedOrigins: ['http://example.test'],
-    networkPolicy: { allowPrivate: false }, ...(signal ? { signal } : {}),
+    networkPolicy: { allowPrivate: false }, ...(signal ? { signal } : {}), ...(browser ? { browser } : {}),
   };
 }
 

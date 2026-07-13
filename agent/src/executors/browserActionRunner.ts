@@ -90,10 +90,12 @@ export class BrowserActionRunner implements ActionRunner {
   private readonly provider: BrowserProvider;
   private readonly maxRequests: number;
   private readonly resolveHost?: (hostname: string) => Promise<readonly { address: string }[]>;
+  private readonly resolveHostExplicit: boolean;
 
   constructor(options: BrowserActionRunnerOptions = {}) {
     this.provider = options.provider ?? defaultProvider;
     this.maxRequests = options.maxRequests ?? MAX_REQUESTS;
+    this.resolveHostExplicit = options.resolve !== undefined;
     this.resolveHost = options.resolve ?? (this.provider === defaultProvider
       ? async (hostname) => (await lookup(hostname, { all: true, verbatim: true })).map((entry) => ({ address: entry.address }))
       : undefined);
@@ -120,6 +122,13 @@ export class BrowserActionRunner implements ActionRunner {
     }
 
     const scope = createDeadline(item.timeoutMs, context.signal);
+    let provider: BrowserProvider;
+    try {
+      provider = context.browser === undefined ? this.provider : providerFromUnknown(context.browser);
+    } catch {
+      scope.dispose();
+      return normalized(failure(item, 'not_run', 'environment', 'Browser provider is unavailable.'), context);
+    }
     let browser: BrowserLike | undefined;
     let browserContext: BrowserContextLike | undefined;
     let page: PageLike | undefined;
@@ -143,9 +152,10 @@ export class BrowserActionRunner implements ActionRunner {
 
     try {
       throwIfAborted(scope.signal);
-      await this.assertResolvedHost(base.hostname, context.networkPolicy.allowPrivate, scope.signal);
-      assertBrowserProvider(this.provider);
-      browser = await raceAbortOwned(this.provider.launch({ headless: true }), scope.signal, (value) => value.close());
+      const resolver = context.browser === undefined || this.resolveHostExplicit ? this.resolveHost : undefined;
+      await this.assertResolvedHost(base.hostname, context.networkPolicy.allowPrivate, scope.signal, resolver);
+      assertBrowserProvider(provider);
+      browser = await raceAbortOwned(provider.launch({ headless: true }), scope.signal, (value) => value.close());
       assertBrowser(browser);
       browserContext = await raceAbortOwned(browser.newContext({ baseURL: action.baseUrl, serviceWorkers: 'block' }), scope.signal, (value) => value.close());
       assertBrowserContext(browserContext);
@@ -197,13 +207,13 @@ export class BrowserActionRunner implements ActionRunner {
     return normalized(result, context);
   }
 
-  private async assertResolvedHost(hostname: string, allowPrivate: boolean, signal: AbortSignal): Promise<void> {
-    if (!this.resolveHost) return;
+  private async assertResolvedHost(hostname: string, allowPrivate: boolean, signal: AbortSignal, resolver?: (hostname: string) => Promise<readonly { address: string }[]>): Promise<void> {
+    if (!resolver) return;
     if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
       if (!allowPrivate) throw new BrowserEnvironmentError();
       return;
     }
-    const addresses = await raceAbort(this.resolveHost(hostname), signal);
+    const addresses = await raceAbort(resolver(hostname), signal);
     if (addresses.length === 0 || addresses.some((entry) => !isAllowedNetworkAddress(entry.address, { allowPrivate }))) {
       throw new BrowserEnvironmentError();
     }
@@ -388,6 +398,7 @@ function raceAbortOwned<T>(operation: Promise<T>, signal: AbortSignal, dispose: 
 }
 function throwIfAborted(signal: AbortSignal): void { if (signal.aborted) throw new BrowserEnvironmentError(); }
 function assertBrowserProvider(value: BrowserProvider): void { if (!value || typeof value.launch !== 'function') throw new BrowserEnvironmentError(); }
+function providerFromUnknown(value: unknown): BrowserProvider { if (!value || typeof value !== 'object' || typeof (value as { launch?: unknown }).launch !== 'function') throw new BrowserEnvironmentError(); return value as BrowserProvider; }
 function assertBrowser(value: BrowserLike): void { if (!value || typeof value.newContext !== 'function' || typeof value.close !== 'function') throw new BrowserEnvironmentError(); }
 function assertBrowserContext(value: BrowserContextLike): void { if (!value || typeof value.newPage !== 'function' || typeof value.route !== 'function' || typeof value.close !== 'function' || !value.tracing || typeof value.tracing.start !== 'function' || typeof value.tracing.stop !== 'function') throw new BrowserEnvironmentError(); }
 function assertPage(value: PageLike): void { if (!value || typeof value.goto !== 'function' || typeof value.locator !== 'function' || typeof value.screenshot !== 'function' || typeof value.close !== 'function') throw new BrowserEnvironmentError(); }
