@@ -16,6 +16,8 @@ const MAX_ROUTE_HEADERS = 64;
 const MAX_ROUTE_HEADER_VALUE = 4_096;
 const MAX_PATTERN = 4_096;
 const MAX_EVIDENCE_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_STEPS = 100;
+const MAX_ROUTE_MOCKS = 50;
 const ABSOLUTE_URL = /^[Hh][Tt][Tt][Pp][Ss]?:\/\/[^\u0000-\u0020\u007f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+$/u;
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
@@ -427,7 +429,7 @@ function parseBaseUrl(value: string): URL { if (!ABSOLUTE_URL.test(value)) throw
 function parseAllowedOrigins(origins: readonly string[]): Set<string> { if (!Array.isArray(origins) || origins.length === 0) throw new Error('Allowed browser origins are required.'); return new Set(origins.map((origin) => { const parsed = parseBaseUrl(origin); if (parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('Allowed browser origin must not include a path.'); return parsed.origin; })); }
 function parseRequestUrl(value: string): URL { return parseBaseUrl(value); }
 function resolveRelativePath(value: string, base: URL): URL { if (!value.startsWith('/') || value.startsWith('//') || /[\u0000-\u0020\u007f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/u.test(value) || value.split('/').includes('..') || /%(?:00|2e|2f|5c)/i.test(value)) throw new BrowserEnvironmentError(); const url = new URL(value, base); if (url.origin !== base.origin) throw new BrowserEnvironmentError(); return url; }
-function validateBrowserAction(action: Extract<TestPlanItem['action'], { kind: 'browser' }>, base: URL): void { for (const step of action.steps) if (step.op === 'goto') resolveRelativePath(step.path, base); for (const mock of action.routeMocks) { parsePattern(mock.urlPattern, base, new Set([base.origin])); } }
+function validateBrowserAction(action: Extract<TestPlanItem['action'], { kind: 'browser' }>, base: URL): void { if (action.steps.length === 0 || action.steps.length > MAX_STEPS || action.routeMocks.length > MAX_ROUTE_MOCKS) throw new BrowserEnvironmentError(); for (const step of action.steps) if (step.op === 'goto') resolveRelativePath(step.path, base); for (const mock of action.routeMocks) { parsePattern(mock.urlPattern, base, new Set([base.origin])); } }
 
 interface Pattern { origin: string; path: string; }
 function parsePattern(raw: string, base: URL, allowedOrigins: Set<string>): Pattern { if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_PATTERN || /[\u0000-\u0020\u007f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/u.test(raw) || /(?:^|\/)\.\.?(?:[/?#]|$)/.test(raw) || /%(?:00|2e|2f|5c)/i.test(raw)) throw new BrowserEnvironmentError(); const parsed = raw.startsWith('/') ? new URL(raw, base) : parseBaseUrl(raw); if (parsed.origin !== base.origin || !allowedOrigins.has(parsed.origin) || parsed.hash) throw new BrowserEnvironmentError(); if (parsed.pathname === '/' || parsed.pathname.replaceAll('*', '').split('/').filter(Boolean).length === 0) throw new BrowserEnvironmentError(); return { origin: parsed.origin, path: `${parsed.pathname}${parsed.search}` }; }
