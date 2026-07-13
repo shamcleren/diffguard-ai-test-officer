@@ -43,7 +43,7 @@ interface RevisionOutcome {
   process?: ProcessEvidence;
   result?: CommandResult;
   integrityFailed?: boolean;
-  environmentFailure?: 'sandbox' | 'execution' | 'timeout' | 'cleanup';
+  environmentFailure?: 'sandbox' | 'execution' | 'timeout' | 'cleanup' | 'integrity';
 }
 
 export class NativeActionRunner implements ActionRunner {
@@ -93,7 +93,10 @@ export class NativeActionRunner implements ActionRunner {
       });
       if (result.timedOut) environmentFailure = 'timeout';
       const audit = await sandbox.auditIntegrity();
-      if (!audit.clean) integrityFailed = true;
+      if (!audit.clean) {
+        if (audit.failure === 'environment') environmentFailure = 'integrity';
+        else integrityFailed = true;
+      }
     } catch {
       environmentFailure = sandbox ? 'execution' : 'sandbox';
     } finally {

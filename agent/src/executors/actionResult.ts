@@ -83,15 +83,17 @@ export interface ActionResult {
   evidence: ActionEvidence;
 }
 
-export function isSensitiveHeaderName(name: string): boolean {
-  return /authorization|cookie|token|api[-_]?key|apikey|secret|password|credential|session/i.test(name);
+const PUBLIC_EVIDENCE_HEADERS = new Set(['accept', 'accept-language', 'content-length', 'content-type']);
+
+export function isPublicEvidenceHeaderName(name: string): boolean {
+  return PUBLIC_EVIDENCE_HEADERS.has(name.toLowerCase());
 }
 
 export function redactEvidenceHeaders(headers: Record<string, string>): Record<string, string> {
   const normalized: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers).slice(0, ACTION_RESULT_LIMITS.headers)) {
     const key = name.toLowerCase();
-    normalized[key] = isSensitiveHeaderName(key) ? '[REDACTED]' : value;
+    normalized[key] = isPublicEvidenceHeaderName(key) ? value : '[REDACTED]';
   }
   return normalized;
 }
@@ -196,9 +198,9 @@ function normalizeHeaders(headers: Record<string, string>, sanitize: (value: unk
   const normalized: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers).slice(0, ACTION_RESULT_LIMITS.headers)) {
     const key = boundedText(name.toLowerCase(), 256, sanitize);
-    normalized[key] = isSensitiveHeaderName(key)
-      ? '[REDACTED]'
-      : boundedText(value, 4_096, sanitize);
+    normalized[key] = isPublicEvidenceHeaderName(key)
+      ? boundedText(value, 4_096, sanitize)
+      : '[REDACTED]';
   }
   return normalized;
 }
@@ -217,11 +219,15 @@ function redactJson(value: JsonValue, sanitize: (value: unknown) => string): Jso
   const result: Record<string, JsonValue> = {};
   for (const [key, entry] of Object.entries(value).slice(0, 256)) {
     if (key === '__proto__' || key === 'prototype' || key === 'constructor') continue;
-    result[key] = isSensitiveHeaderName(key)
+    result[key] = isSensitiveFieldName(key)
       ? '[REDACTED]'
       : redactJson(entry, sanitize);
   }
   return result;
+}
+
+function isSensitiveFieldName(name: string): boolean {
+  return /authorization|cookie|token|api[-_]?key|apikey|secret|password|credential|session/i.test(name);
 }
 
 function boundedText(value: unknown, maximum: number, sanitize: (value: unknown) => string): string {

@@ -2,7 +2,6 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import type { LookupFunction } from 'node:net';
 import ipaddr from 'ipaddr.js';
 import { Agent, request as undiciRequest, type Dispatcher } from 'undici';
-import { isSensitiveHeaderName } from './actionResult.js';
 
 const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
 const DEFAULT_MAX_REDIRECTS = 5;
@@ -137,7 +136,11 @@ export class UndiciSafeHttpTransport implements SafeHttpTransport {
           if (redirects >= this.maxRedirects) throw new Error('HTTP redirect limit exceeded.');
           const nextUrl = parseRequestUrl(new URL(location, currentUrl).toString());
           assertAllowedOrigin(nextUrl, allowedOrigins);
-          if (nextUrl.origin !== currentUrl.origin) headers = stripCrossOriginHeaders(headers);
+          if (nextUrl.origin !== currentUrl.origin) {
+            const preservesBody = (response.statusCode === 307 || response.statusCode === 308)
+              && body !== undefined && method !== 'GET' && method !== 'HEAD';
+            headers = retainCrossOriginHeaders(headers, preservesBody);
+          }
           redirects += 1;
           if (response.statusCode === 303 || ((response.statusCode === 301 || response.statusCode === 302) && method === 'POST')) {
             method = 'GET';
@@ -268,8 +271,9 @@ function stripEntityHeaders(headers: Record<string, string>): Record<string, str
   return Object.fromEntries(Object.entries(headers).filter(([name]) => !/^(?:content-length|content-type)$/i.test(name)));
 }
 
-function stripCrossOriginHeaders(headers: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(headers).filter(([name]) => !isSensitiveHeaderName(name)));
+function retainCrossOriginHeaders(headers: Record<string, string>, includeContentType: boolean): Record<string, string> {
+  const allowed = new Set(['accept', 'accept-language', ...(includeContentType ? ['content-type'] : [])]);
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => allowed.has(name.toLowerCase())));
 }
 
 function isRedirect(status: number): boolean {

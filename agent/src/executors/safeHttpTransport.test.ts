@@ -9,12 +9,20 @@ test('safe HTTP transport pins approved DNS and revalidates every redirect hop',
   let redirectedAuthToken: string | undefined;
   let redirectedSession: string | undefined;
   let redirectedTrace: string | undefined;
+  let redirectedSignature: string | undefined;
+  let redirectedAccessKey: string | undefined;
+  let redirectedCustom: string | undefined;
+  let redirectedAccept: string | undefined;
   const target = await listen((request, response) => {
     redirectedAuthorization = request.headers.authorization;
     redirectedApiKey = request.headers['x-api-key'] as string | undefined;
     redirectedAuthToken = request.headers['x-auth-token'] as string | undefined;
     redirectedSession = request.headers['x-session-id'] as string | undefined;
     redirectedTrace = request.headers['x-trace-id'] as string | undefined;
+    redirectedSignature = request.headers['x-signature'] as string | undefined;
+    redirectedAccessKey = request.headers['x-access-key'] as string | undefined;
+    redirectedCustom = request.headers['x-custom'] as string | undefined;
+    redirectedAccept = request.headers.accept;
     response.setHeader('content-type', 'application/json');
     response.end('{"ok":true}');
   });
@@ -40,6 +48,10 @@ test('safe HTTP transport pins approved DNS and revalidates every redirect hop',
         'x-auth-token': 'must-not-cross-origin',
         'x-session-id': 'must-not-cross-origin',
         'x-trace-id': 'safe-trace',
+        'x-signature': 'must-not-cross-origin',
+        'x-access-key': 'must-not-cross-origin',
+        'x-custom': 'must-not-cross-origin',
+        accept: 'application/json',
       },
       allowedOrigins: [`http://start.test:${redirect.port}`, `http://target.test:${target.port}`],
       networkPolicy: { allowPrivate: true },
@@ -53,7 +65,48 @@ test('safe HTTP transport pins approved DNS and revalidates every redirect hop',
     assert.equal(redirectedApiKey, undefined);
     assert.equal(redirectedAuthToken, undefined);
     assert.equal(redirectedSession, undefined);
-    assert.equal(redirectedTrace, 'safe-trace');
+    assert.equal(redirectedTrace, undefined);
+    assert.equal(redirectedSignature, undefined);
+    assert.equal(redirectedAccessKey, undefined);
+    assert.equal(redirectedCustom, undefined);
+    assert.equal(redirectedAccept, 'application/json');
+  } finally {
+    await transport.close();
+    await close(redirect.server);
+    await close(target.server);
+  }
+});
+
+test('cross-origin redirects retain content type only when 307 preserves the request body', async () => {
+  const received: Array<{ method?: string; contentType?: string; body: string }> = [];
+  const target = await listen((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(chunk));
+    request.on('end', () => {
+      received.push({ method: request.method, contentType: request.headers['content-type'], body: Buffer.concat(chunks).toString('utf8') });
+      response.setHeader('content-type', 'application/json');
+      response.end('{}');
+    });
+  });
+  const redirect = await listen((request, response) => {
+    response.statusCode = request.url === '/preserve' ? 307 : 303;
+    response.setHeader('location', `http://body-target.test:${target.port}/target`);
+    response.end();
+  });
+  const transport = new UndiciSafeHttpTransport({ resolve: async () => [{ address: '127.0.0.1', family: 4 }] });
+  const allowedOrigins = [`http://body-start.test:${redirect.port}`, `http://body-target.test:${target.port}`];
+  try {
+    for (const path of ['/preserve', '/switch']) {
+      await transport.request({
+        method: 'POST', url: `http://body-start.test:${redirect.port}${path}`,
+        headers: { 'content-type': 'application/json', 'x-custom': 'drop' }, body: '{}',
+        allowedOrigins, networkPolicy: { allowPrivate: true }, timeoutMs: 1_000,
+      });
+    }
+    assert.deepEqual(received, [
+      { method: 'POST', contentType: 'application/json', body: '{}' },
+      { method: 'GET', contentType: undefined, body: '' },
+    ]);
   } finally {
     await transport.close();
     await close(redirect.server);

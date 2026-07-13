@@ -67,6 +67,68 @@ test('execution sandbox integrity detects generated artifact modification, addit
   }
 });
 
+test('execution sandbox integrity fails generically on globally wide and deeply nested generated trees', async () => {
+  const fixture = await gitFixture();
+  try {
+    const workspace = fakeWorkspace(fixture.root, fixture.repo, fixture.headSha);
+    await mkdir(workspace.generatedDir, { recursive: true });
+    const sandbox = await new GitWorktreeExecutionSandboxProvider({ run: fixture.run, nonce: () => 'bounds' })
+      .create(workspace, 'head', 'NATIVE-BOUNDS');
+    const generated = join(sandbox.checkoutDir, '.diffguard', 'generated');
+    try {
+      const wide = join(generated, 'wide');
+      await mkdir(wide);
+      await Promise.all(Array.from({ length: 1_025 }, (_, index) => mkdir(join(wide, `d-${index}`))));
+      const wideAudit = await sandbox.auditIntegrity();
+      assert.equal(wideAudit.clean, false);
+      assert.equal(wideAudit.failure, 'environment');
+      await rm(wide, { recursive: true, force: true });
+      assert.equal((await sandbox.auditIntegrity()).clean, true);
+
+      let deep = join(generated, 'deep');
+      await mkdir(deep);
+      for (let depth = 0; depth < 40; depth += 1) {
+        deep = join(deep, `d-${depth}`);
+        await mkdir(deep);
+      }
+      const deepAudit = await sandbox.auditIntegrity();
+      assert.equal(deepAudit.clean, false);
+      assert.equal(deepAudit.failure, 'environment');
+    } finally {
+      await sandbox.cleanup();
+    }
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('execution sandbox integrity audit has an independent deadline', async () => {
+  const fixture = await gitFixture();
+  try {
+    const workspace = fakeWorkspace(fixture.root, fixture.repo, fixture.headSha);
+    await mkdir(workspace.generatedDir, { recursive: true });
+    const sandbox = await new GitWorktreeExecutionSandboxProvider({
+      run: fixture.run,
+      nonce: () => 'deadline',
+      integrityAuditTimeoutMs: 5,
+      beforeIntegrityFsOperation: async (phase) => {
+        if (phase === 'audit') await new Promise((resolve) => setTimeout(resolve, 50));
+      },
+    }).create(workspace, 'head', 'NATIVE-DEADLINE');
+    try {
+      const started = Date.now();
+      const audit = await sandbox.auditIntegrity();
+      assert.equal(audit.clean, false);
+      assert.equal(audit.failure, 'environment');
+      assert(Date.now() - started < 100);
+    } finally {
+      await sandbox.cleanup();
+    }
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('execution sandbox fails closed for local or unverified revisions', async () => {
   const fixture = await gitFixture();
   try {

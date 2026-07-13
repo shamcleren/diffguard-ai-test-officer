@@ -97,6 +97,12 @@ test('native runner surfaces timeout, integrity and cleanup failures', async () 
   assert.equal(dirtyResult.status, 'failed');
   assert.equal(dirtyResult.category, 'test');
 
+  const auditEnvironment = nativeFixture({ head: command(0) });
+  auditEnvironment.provider.audits.head = { clean: false, failure: 'environment', reason: 'bounded audit failed' };
+  const auditEnvironmentResult = await auditEnvironment.runner.run(nativeItem('head-only'), auditEnvironment.context);
+  assert.equal(auditEnvironmentResult.status, 'not_run');
+  assert.equal(auditEnvironmentResult.category, 'environment');
+
   const cleanup = nativeFixture({ head: command(0) });
   cleanup.provider.cleanupFails.add('head');
   const cleanupResult = await cleanup.runner.run(nativeItem('head-only'), cleanup.context);
@@ -183,7 +189,9 @@ class FakeSandboxProvider implements ExecutionSandboxProvider {
   created: WorkspaceRevision[] = [];
   cleaned: WorkspaceRevision[] = [];
   cleanupFails = new Set<WorkspaceRevision>();
-  audits: Record<WorkspaceRevision, { clean: boolean; reason?: string }> = { base: { clean: true }, head: { clean: true } };
+  audits: Record<WorkspaceRevision, { clean: boolean; failure?: 'mutation' | 'environment'; reason?: string }> = {
+    base: { clean: true }, head: { clean: true },
+  };
 
   async create(_workspace: WorkspaceHandle, revision: WorkspaceRevision): Promise<ExecutionSandbox> {
     this.created.push(revision);

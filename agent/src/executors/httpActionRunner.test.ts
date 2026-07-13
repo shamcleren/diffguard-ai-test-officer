@@ -8,7 +8,7 @@ import type { SafeHttpRequest, SafeHttpResponse, SafeHttpTransport } from './saf
 test('HTTP runner records redacted request/response evidence and evaluates deterministic JSON assertions', async () => {
   const transport = fakeTransport({
     ...response(200, '{"finalPrice":76,"items":["dense","bm25"],"meta":{"requestId":"r1"}}'),
-    headers: { 'content-type': 'application/json', 'set-cookie': 'session=secret' },
+    headers: { 'content-type': 'application/json', 'set-cookie': 'session=secret', 'x-debug': 'must-redact' },
   });
   const item = httpItem();
   const result = await new HttpActionRunner({ transport }).run(item, context());
@@ -18,6 +18,8 @@ test('HTTP runner records redacted request/response evidence and evaluates deter
   });
   assert.equal(result.evidence.http?.[0]?.requestHeaders?.authorization, '[REDACTED]');
   assert.equal(result.evidence.http?.[0]?.responseHeaders?.['set-cookie'], '[REDACTED]');
+  assert.equal(result.evidence.http?.[0]?.responseHeaders?.['x-debug'], '[REDACTED]');
+  assert.equal(result.evidence.http?.[0]?.responseHeaders?.['content-type'], 'application/json');
   assert.equal(transport.requests.length, 1);
 });
 
