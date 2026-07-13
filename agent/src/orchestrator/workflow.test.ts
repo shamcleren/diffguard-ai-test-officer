@@ -158,6 +158,43 @@ test('generic workflow keeps a no-command project reportable instead of throwing
   }
 });
 
+test('required ACP failure still writes an auditable failure report before rethrowing', async () => {
+  const outDir = await mkdtemp('/tmp/diffguard-required-runtime-report-');
+  const workspace = fakeWorkflowWorkspace(() => undefined);
+  const input: WorkflowInput = { contractPath: 'auto', mode: 'execute', llmMode: 'off', runtimeMode: 'off', browserMock: 'deny', outDir };
+  const requiredRuntime = {
+    kind: 'codebuddy-acp' as const,
+    required: true,
+    connect: async () => ({ loadSession: false, prompt: false }),
+    generateStructured: async () => {
+      throw Object.assign(new Error('ACP request failed with status code 500'), {
+        events: [{ type: 'error', message: 'ACP request failed with status code 500', at: new Date(0).toISOString() }],
+      });
+    },
+    cancel: async () => undefined,
+    dispose: async () => undefined,
+  } as unknown as AgentRuntime;
+  const dependencies: WorkflowDependencies = {
+    collectContext: async () => ({ diffText: 'diff', changedPaths: [], rawInput: input, source: { type: 'file', repoRoot: workspace.headDir } }),
+    workspaceManager: { prepare: async () => workspace },
+    scanRepository: async () => ({ rootDir: workspace.headDir, components: [], commands: [], entrypoints: {}, relevantFiles: [], gaps: [] }),
+    resolveDeployContract: async () => ({ app: { name: 'fixture', repoRoot: workspace.headDir }, deploy: { type: 'native' }, entrypoints: {} }),
+    createRuntime: () => requiredRuntime,
+    analyzeChange: async () => ({ summary: 'fixture', riskLevel: 'low', changedFiles: [], impactedApis: [], impactedPages: [], impactedJourneys: [], riskReasons: [] }),
+  };
+  try {
+    await assert.rejects(runWorkflow(input, dependencies), /Required agent runtime/);
+    for (const name of ['run.json', 'test-plan.json', 'agent-events.jsonl', 'permission-audit.jsonl', 'quality-gate.json', 'report.md', 'report.html']) {
+      assert.equal(await exists(join(outDir, name)), true, name);
+    }
+    const run = JSON.parse(await readFile(join(outDir, 'run.json'), 'utf8')) as { runtime: { kind: string; required: boolean } };
+    assert.deepEqual(run.runtime, { kind: 'codebuddy-acp', required: true, eventCount: 1 });
+    assert.match(await readFile(join(outDir, 'agent-events.jsonl'), 'utf8'), /status code 500/);
+  } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
 function genericPlan(): TestPlan {
   return {
     version: 1,

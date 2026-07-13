@@ -41,24 +41,24 @@ if [[ "$RUN_LIVE" == "1" ]]; then
       exit 2
     fi
   else
-    live_ci_args=()
-    if [[ "$LIVE_REQUIRED" == "1" ]]; then
-      live_ci_args+=(--ci)
-    fi
     if [[ "$LIVE_RUNTIME" == "codebuddy-acp" ]]; then
       echo "[accept] CodeBuddy permission requests remain deny-by-default; generated files stay under the workspace jail."
     else
       echo "[accept] Runtime '$LIVE_RUNTIME' selected; runtime factory owns CodeBuddy/API fallback and required-mode checks."
     fi
     echo "[accept] PR#1684 live $LIVE_RUNTIME execute -> $LIVE_OUT"
-    DIFFGUARD_LIVE_CODEBUDDY=1 npm run agent -- run \
-      --pr-url "$PR_URL" \
-      --contract auto \
-      --mode execute \
-      --runtime "$LIVE_RUNTIME" \
-      --browser-mock allow \
-      --out "$LIVE_OUT" \
-      "${live_ci_args[@]}"
+    live_args=(
+      --pr-url "$PR_URL"
+      --contract auto
+      --mode execute
+      --runtime "$LIVE_RUNTIME"
+      --browser-mock allow
+      --out "$LIVE_OUT"
+    )
+    if [[ "$LIVE_REQUIRED" == "1" ]]; then
+      live_args+=(--ci)
+    fi
+    DIFFGUARD_LIVE_CODEBUDDY=1 npm run agent -- run "${live_args[@]}"
   fi
 fi
 

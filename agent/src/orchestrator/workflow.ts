@@ -125,18 +125,21 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
   const workspace = await manager.prepare(context, testRunId);
   let runtime: AgentRuntime | undefined;
   let primaryError: unknown;
+  let scan: RepositoryScan | undefined;
+  let contract: Awaited<ReturnType<typeof resolveDeployContract>> | undefined;
+  let change: Awaited<ReturnType<typeof analyzeChange>> | undefined;
+  const runtimeEvents: AgentEvent[] = [];
   try {
-    const scan = await (dependencies.scanRepository ?? scanRepository)({ rootDir: workspace.headDir, changedPaths: context.changedPaths });
-    const contract = await (dependencies.resolveDeployContract ?? resolveDeployContract)(input.contractPath, scan);
+    scan = await (dependencies.scanRepository ?? scanRepository)({ rootDir: workspace.headDir, changedPaths: context.changedPaths });
+    contract = await (dependencies.resolveDeployContract ?? resolveDeployContract)(input.contractPath, scan);
     const llmConfig = await loadLlmConfig({ mode: input.llmMode, cwd: workspace.headDir });
     const llm = createJsonLlmClient(llmConfig);
     const runtimeConfig = await loadRuntimeConfig({ mode: input.runtimeMode ?? 'auto', cwd: workspace.headDir, env: process.env });
     runtime = dependencies.createRuntime
       ? dependencies.createRuntime(runtimeConfig, input, workspace)
       : createAgentRuntime(runtimeConfig, { llmConfig, llmClient: llm, diagnosticEnv: process.env });
-    const runtimeEvents: AgentEvent[] = [];
     const planningRuntime = captureRuntimeEvents(runtime, runtimeEvents);
-    const change = await (dependencies.analyzeChange ?? analyzeChange)(context, llm);
+    change = await (dependencies.analyzeChange ?? analyzeChange)(context, llm);
     const plan = await (dependencies.planGenericTests ?? planGenericTests)({
       context,
       scan,
@@ -213,6 +216,25 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
     return { decision: gate.decision, reportPath: artifacts.reportPath!, htmlReportPath: artifacts.htmlReportPath!, evidencePath: artifacts.evidencePath!, artifactPaths: artifacts };
   } catch (error) {
     primaryError = error;
+    if (runtime && scan && contract && change) {
+      try {
+        await writeGenericFailureArtifacts({
+          outDir,
+          testRunId,
+          context,
+          workspace,
+          scan,
+          contract,
+          change,
+          runtime,
+          runtimeEvents: boundRuntimeEvents(runtimeEvents),
+          error,
+        });
+      } catch {
+        // Preserve the original required-runtime failure; failure artifact
+        // generation is best-effort and must not mask the primary error.
+      }
+    }
     throw error;
   } finally {
     const cleanupFailures: Error[] = [];
@@ -443,8 +465,13 @@ function captureRuntimeEvents(runtime: AgentRuntime, events: AgentEvent[]): Agen
         const result = await runtime.generateStructured(input);
         events.push(...result.events);
         return result;
-      } catch {
-        events.push({ type: 'error', message: 'Structured runtime generation failed.', at: new Date().toISOString() });
+      } catch (error) {
+        if (error && typeof error === 'object' && 'events' in error && Array.isArray(error.events)) {
+          events.push(...error.events as AgentEvent[]);
+        }
+        if (!events.some((event) => event.type === 'error')) {
+          events.push({ type: 'error', message: 'Structured runtime generation failed.', at: new Date().toISOString() });
+        }
         throw new Error('Structured runtime generation failed.');
       }
     },
@@ -509,6 +536,66 @@ async function writeGenericArtifacts(input: {
   await writeFile(paths.junitPath, generateJUnit(safeResults as readonly ActionResult[]));
   await writeFile(paths.runPath, JSON.stringify({ testRunId: input.testRunId, source: safeSource, revisions: input.workspace.revisions, runtime: { ...input.runtimeMetadata, eventCount: input.runtimeEvents.length }, scan: safeScan, contract: safeContract, decision: input.gate.decision, artifacts: paths, generated: safeGenerated, results: safeResults }, null, 2));
   return paths;
+}
+
+async function writeGenericFailureArtifacts(input: {
+  outDir: string;
+  testRunId: string;
+  context: Awaited<ReturnType<typeof collectContext>>;
+  workspace: WorkspaceHandle;
+  scan: RepositoryScan;
+  contract: Awaited<ReturnType<typeof resolveDeployContract>>;
+  change: Awaited<ReturnType<typeof analyzeChange>>;
+  runtime: AgentRuntime;
+  runtimeEvents: readonly AgentEvent[];
+  error: unknown;
+}): Promise<void> {
+  const detail = redactDiagnostic(input.error instanceof Error ? input.error.message : String(input.error));
+  const plan: TestPlan = {
+    version: 1,
+    items: [],
+    generatedArtifacts: [],
+    gaps: [{ code: 'runtime-required-failed', detail: `Required agent runtime failed before producing a TestPlan: ${detail}`, severity: 'blocking' }],
+  };
+  const results: ActionResult[] = [];
+  const matrix: TestMatrixItem[] = [];
+  const bundle = bundleEvidence({ results, matrix, generated: [], testRunId: input.testRunId, changeSummary: input.change.summary });
+  const gate = evaluateQualityGate({
+    plan,
+    results,
+    gaps: [{ id: 'runtime-required-failed', severity: 'blocking', title: 'Agent runtime 失败', detail: plan.gaps[0]!.detail }],
+  });
+  const artifacts = await writeGenericArtifacts({
+    outDir: input.outDir,
+    testRunId: input.testRunId,
+    context: input.context,
+    workspace: input.workspace,
+    scan: input.scan,
+    contract: input.contract,
+    change: input.change,
+    plan,
+    results,
+    matrix,
+    bundle,
+    gate,
+    materialized: [],
+    runtimeEvents: input.runtimeEvents,
+    runtimeMetadata: { kind: input.runtime.kind, required: input.runtime.required },
+  });
+  const reportInput = {
+    decision: gate.decision,
+    context: redactStructured(input.context) as typeof input.context,
+    contract: projectContractForArtifacts(input.contract),
+    changeAnalysis: redactStructured(input.change) as typeof input.change,
+    matrix,
+    evidence: redactStructured(bundle) as typeof bundle,
+    projectDetection: detectProject(input.context),
+    verificationGaps: gate.gaps,
+    decisionReasons: gate.reasons,
+    artifactPaths: artifacts,
+  };
+  await writeFile(artifacts.reportPath!, generateReport(reportInput));
+  await writeFile(artifacts.htmlReportPath!, generateHtmlReport(reportInput));
 }
 
 export function decide(matrix: Array<{ risk: string; status: string; failureCategory?: string }>): Decision {
