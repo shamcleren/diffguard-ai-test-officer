@@ -300,7 +300,9 @@ const planGapSchema = z.object({
 
 const testPlanBodySchema = z.object({
   version: z.literal(1),
-  items: z.array(testPlanItemSchema).min(1).max(TEST_PLAN_LIMITS.items),
+  // An empty plan is valid only as a bounded, blocking fallback when neither
+  // the runtime nor repository scanner can supply an executable action.
+  items: z.array(testPlanItemSchema).min(0).max(TEST_PLAN_LIMITS.items),
   generatedArtifacts: z.array(GENERATED_ARTIFACT_SCHEMA).max(TEST_PLAN_LIMITS.generatedArtifacts),
   gaps: z.array(planGapSchema).max(100),
 }).strict().superRefine((plan, context) => {

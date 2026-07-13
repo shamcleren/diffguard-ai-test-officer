@@ -36,7 +36,7 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
   properties: {
     version: { const: 1 },
     items: {
-      type: 'array', minItems: 1, maxItems: TEST_PLAN_LIMITS.items,
+      type: 'array', minItems: 0, maxItems: TEST_PLAN_LIMITS.items,
       items: {
         ...strictObject({
           id: { type: 'string', pattern: '^[A-Z][A-Z0-9-]{2,63}$' },

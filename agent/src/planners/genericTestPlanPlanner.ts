@@ -608,7 +608,19 @@ export async function planGenericTests(input: PlanGenericTestsInput): Promise<Te
   if (missing.length > 0) {
     return handleRuntimeFailure(input.runtime, baseline, effectiveBaselineGaps, requirements, input.changeAnalysis.riskLevel);
   }
-  return TEST_PLAN_SCHEMA.parse(merged);
+  return TEST_PLAN_SCHEMA.parse(ensureExecutablePlanGap(merged));
+}
+
+function ensureExecutablePlanGap(plan: TestPlan): TestPlan {
+  if (plan.items.length > 0) return plan;
+  return {
+    ...plan,
+    gaps: deduplicateGaps([...plan.gaps, {
+      code: 'empty-test-plan',
+      detail: 'The planner produced no executable test actions; automatic merge approval is not allowed without runtime evidence.',
+      severity: 'blocking',
+    }]),
+  };
 }
 
 async function generateCandidate(
@@ -1170,8 +1182,11 @@ function handleRuntimeFailure(
   riskLevel: ChangeAnalysis['riskLevel'],
   browserOriginMissing = false,
 ): TestPlan {
+  // Explicitly required runtimes always fail closed. Only optional runtime
+  // mode may return an empty schema-valid plan with blocking gaps when neither
+  // source can produce a safe action; this keeps reports reliable without
+  // inventing a command or executing an unsafe no-op.
   if (runtime.required) throw new Error('Required agent runtime could not produce a valid test plan.');
-  if (baseline.length === 0) throw new Error('No approved deterministic test command is available and the optional agent runtime failed.');
   const gaps: TestPlan['gaps'] = [
     ...baselineGaps,
     {
@@ -1180,6 +1195,11 @@ function handleRuntimeFailure(
       severity: requirements.length > 0 || riskLevel === 'high' || browserOriginMissing ? 'blocking' : 'warning',
     },
   ];
+  if (baseline.length === 0) gaps.push({
+    code: 'no-approved-deterministic-command',
+    detail: 'No approved deterministic test command is available; no action was executed and manual confirmation is required.',
+    severity: 'blocking',
+  });
   if (requirements.length > 0) gaps.push({
     code: 'high-risk-coverage-missing',
     detail: `Executable runtime coverage is missing for ${requirements.length} detected high-risk requirement(s).`,

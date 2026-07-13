@@ -360,6 +360,46 @@ test('falls back after the second failure and rethrows only for required runtime
   assert.equal(required.calls.length, 2);
 });
 
+test('creates a safe manual-confirmation plan when no deterministic command exists', async () => {
+  const runtime = new SequenceRuntime([new Error('offline')]);
+  const plan = await planGenericTests({
+    context: BASE_CONTEXT,
+    scan: { ...BASE_SCAN, commands: [], components: [] },
+    changeAnalysis: { ...BASE_ANALYSIS, riskLevel: 'high' },
+    runtime,
+    browserMock: 'deny',
+  });
+  assert.equal(plan.items.length, 0);
+  assert.ok(plan.gaps.some((gap) => gap.code === 'no-approved-deterministic-command' && gap.severity === 'blocking'));
+  assert.ok(plan.gaps.some((gap) => gap.code === 'agent-runtime-failed' && gap.severity === 'blocking'));
+
+  const required = new SequenceRuntime([new Error('offline')], true);
+  await assert.rejects(
+    planGenericTests({
+      context: BASE_CONTEXT,
+      scan: { ...BASE_SCAN, commands: [], components: [] },
+      changeAnalysis: { ...BASE_ANALYSIS, riskLevel: 'high' },
+      runtime: required,
+      browserMock: 'deny',
+    }),
+    /Required agent runtime could not produce a valid test plan/,
+  );
+});
+
+test('marks an empty successful runtime candidate as blocking instead of allowing zero-evidence approval', async () => {
+  const runtime = new SequenceRuntime([{ version: 1, items: [], generatedArtifacts: [], gaps: [] }]);
+  const plan = await planGenericTests({
+    context: BASE_CONTEXT,
+    scan: { ...BASE_SCAN, commands: [], components: [] },
+    changeAnalysis: BASE_ANALYSIS,
+    runtime,
+    browserMock: 'deny',
+  });
+
+  assert.equal(plan.items.length, 0);
+  assert.ok(plan.gaps.some((gap) => gap.code === 'empty-test-plan' && gap.severity === 'blocking'));
+});
+
 test('repairs route mocks denied by policy instead of silently accepting them', async () => {
   const mocked = emptyRuntimePlan();
   const item = mocked.items[0];

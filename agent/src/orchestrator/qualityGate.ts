@@ -95,6 +95,19 @@ function evaluateGenericQualityGate(
   suppliedGaps: readonly VerificationGap[],
 ): QualityGateResult {
   const gaps = [...suppliedGaps];
+  if (plan.items.length === 0) {
+    gaps.push({
+      id: 'gap-empty-test-plan',
+      severity: 'blocking',
+      title: '没有可执行测试项',
+      detail: 'TestPlan 没有任何可执行 action；缺少机器验证证据，不能自动放行。',
+    });
+    return {
+      decision: '需要人工确认',
+      gaps,
+      reasons: ['TestPlan 为空，缺少可执行测试证据。'],
+    };
+  }
   const byId = new Map(results.map((result) => [result.id, result]));
   const highRisk = plan.items.filter((item) => item.risk.level === 'high');
   const reasons: string[] = [];

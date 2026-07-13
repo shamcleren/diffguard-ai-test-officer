@@ -37,6 +37,15 @@ test('generic quality gate does not approve high-risk baseline or unknown failur
   assert.ok(result.gaps.some((gap) => gap.id.includes('NATIVE-001')));
 });
 
+test('generic quality gate blocks an empty plan even when the runtime returned no failures', () => {
+  const result = evaluateQualityGate({
+    plan: { version: 1, items: [], generatedArtifacts: [], gaps: [] },
+    results: [],
+  });
+  assert.equal(result.decision, '需要人工确认');
+  assert.ok(result.gaps.some((gap) => gap.id === 'gap-empty-test-plan' && gap.severity === 'blocking'));
+});
+
 test('evaluateQualityGate requires confirmation when high-risk concerns only have generic regression coverage', () => {
   const result = evaluateQualityGate({
     matrix: [genericPassedMatrixItem()],

@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { WorkflowInput, WorkflowResult, Decision, TestMatrixItem, TestStatus } from '../types.js';
+import type { DeployContract } from '../types.js';
 import { collectContext } from '../collectors/contextCollector.js';
 import { detectProject } from '../detectors/projectDetector.js';
 import { resolveDeployContract } from '../planners/deployContractResolver.js';
@@ -123,6 +124,7 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
   const manager = dependencies.workspaceManager ?? new WorkspaceManager({ cwd: input.repoRoot ?? process.cwd() });
   const workspace = await manager.prepare(context, testRunId);
   let runtime: AgentRuntime | undefined;
+  let primaryError: unknown;
   try {
     const scan = await (dependencies.scanRepository ?? scanRepository)({ rootDir: workspace.headDir, changedPaths: context.changedPaths });
     const contract = await (dependencies.resolveDeployContract ?? resolveDeployContract)(input.contractPath, scan);
@@ -169,12 +171,11 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
     const gate = evaluateQualityGate({
       plan: validated,
       results,
-      gaps: validated.gaps.map((gap) => ({
-        id: `plan-${gap.code}`,
-        severity: gap.severity ?? 'blocking',
-        title: 'TestPlan 验证缺口',
-        detail: gap.detail,
-      })),
+      gaps: [
+        ...validated.gaps.map((gap) => ({ id: `plan-${gap.code}`, severity: gap.severity ?? 'blocking' as const, title: 'TestPlan 验证缺口', detail: gap.detail })),
+        ...scan.gaps.map((gap) => ({ id: `scan-${gap.code}`, severity: 'blocking' as const, title: 'Repository 扫描缺口', detail: gap.detail })),
+        ...(contract.verificationGaps ?? []).map((gap) => ({ id: `contract-${gap.code}`, severity: 'blocking' as const, title: '部署契约验证缺口', detail: gap.detail })),
+      ],
     });
     const artifacts = await writeGenericArtifacts({
       outDir,
@@ -195,9 +196,9 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
     });
     const reportInput = {
       decision: gate.decision,
-      context,
-      contract,
-      changeAnalysis: change,
+      context: redactStructured(context) as typeof context,
+      contract: projectContractForArtifacts(contract),
+      changeAnalysis: redactStructured(change) as typeof change,
       matrix,
       evidence: bundle,
       projectDetection: detectProject(context),
@@ -208,19 +209,25 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
     await writeFile(artifacts.reportPath!, generateReport(reportInput));
     await writeFile(artifacts.htmlReportPath!, generateHtmlReport(reportInput));
     return { decision: gate.decision, reportPath: artifacts.reportPath!, htmlReportPath: artifacts.htmlReportPath!, evidencePath: artifacts.evidencePath!, artifactPaths: artifacts };
+  } catch (error) {
+    primaryError = error;
+    throw error;
   } finally {
     const cleanupFailures: Error[] = [];
     try {
       await runtime?.dispose();
-    } catch {
-      cleanupFailures.push(new Error('Agent runtime disposal failed.'));
+    } catch (error) {
+      cleanupFailures.push(error instanceof Error ? error : new Error('Agent runtime disposal failed.', { cause: error }));
     }
     try {
       await workspace.cleanup();
-    } catch {
-      cleanupFailures.push(new Error('Execution workspace cleanup failed.'));
+    } catch (error) {
+      cleanupFailures.push(error instanceof Error ? error : new Error('Execution workspace cleanup failed.', { cause: error }));
     }
-    if (cleanupFailures.length > 0) throw new AggregateError(cleanupFailures, 'Workflow cleanup failed due to an environment error.');
+    if (cleanupFailures.length > 0) {
+      const errors = primaryError === undefined ? cleanupFailures : [primaryError, ...cleanupFailures];
+      throw new AggregateError(errors, 'Workflow cleanup failed after a workflow error or successful run.');
+    }
   }
 }
 
@@ -235,7 +242,7 @@ function downgradeBaseHeadPlan(plan: TestPlan): TestPlan {
 function addGeneratedExecutionGap(plan: TestPlan): TestPlan {
   if (plan.generatedArtifacts.length === 0 || !plan.items.some((item) => item.risk.level === 'high')) return plan;
   const commandPaths = plan.items.flatMap((item) => item.action.kind === 'native' ? item.action.command.args : []);
-  const explicitlyMapped = plan.generatedArtifacts.some((artifact) => commandPaths.includes(artifact.relativePath));
+  const explicitlyMapped = plan.generatedArtifacts.some((artifact) => commandPaths.some((path) => normalizeGeneratedReference(path) === normalizeGeneratedReference(artifact.relativePath)));
   if (explicitlyMapped) return plan;
   return {
     ...plan,
@@ -245,6 +252,108 @@ function addGeneratedExecutionGap(plan: TestPlan): TestPlan {
       severity: 'blocking',
     }],
   };
+}
+
+function normalizeGeneratedReference(value: string): string {
+  return value.replaceAll('\\', '/').replace(/^\.\//, '');
+}
+
+function redactStructured<T>(value: T): T {
+  const seen = new WeakSet<object>();
+  const visit = (current: unknown, key?: string): unknown => {
+    if (typeof current === 'string') return redactDiagnostic(current);
+    if (current === null || typeof current !== 'object') return current;
+    if (seen.has(current)) return '[REDACTED_CYCLE]';
+    seen.add(current);
+    if (key && /authorization|cookie|token|secret|password|credential|api[-_]?key/i.test(key)) return '[REDACTED]';
+    if (Array.isArray(current)) return current.slice(0, 512).map((entry) => visit(entry));
+    return Object.fromEntries(Object.entries(current).slice(0, 512).map(([entryKey, entry]) => [entryKey, visit(entry, entryKey)]));
+  };
+  return visit(value) as T;
+}
+
+function redactDiagnostic(value: string): string {
+  let text = value.replace(/(https?:\/\/)([^/\s@]+)@/gi, '$1[REDACTED]@');
+  text = text.replace(/(authorization\s*[:=]\s*bearer\s+)[^\s,;]+/gi, '$1[REDACTED]');
+  text = text.replace(/(cookie\s*[:=]\s*)[^\n]+/gi, '$1[REDACTED]');
+  text = text.replace(/((?:api[-_]?key|token|secret|password|credential)\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]');
+  return text.length <= 64 * 1024 ? text : `${text.slice(0, 64 * 1024 - 12)}…[truncated]`;
+}
+
+/**
+ * Keep generated artifacts useful for review without serializing the deploy
+ * contract itself.  The contract may contain arbitrary project-specific
+ * fields (including observability credentials), so only this allow-listed
+ * summary is persisted or passed to report rendering.
+ */
+function projectContractForArtifacts(contract: DeployContract): DeployContract {
+  const detection = contract.project?.detection;
+  const projected: DeployContract = {
+    app: { name: redactDiagnostic(contract.app.name), repoRoot: '[REDACTED]' },
+    deploy: { type: redactDiagnostic(contract.deploy.type) },
+    entrypoints: {},
+  };
+  const apiOrigin = safeUrlOrigin(contract.entrypoints.api?.baseUrl);
+  const webOrigin = safeUrlOrigin(contract.entrypoints.web?.baseUrl);
+  const healthOrigin = safeUrlOrigin(contract.healthCheck?.url);
+  if (apiOrigin) projected.entrypoints.api = { baseUrl: apiOrigin };
+  if (webOrigin) projected.entrypoints.web = { baseUrl: webOrigin };
+  if (healthOrigin && contract.healthCheck) {
+    projected.healthCheck = { url: healthOrigin, timeoutSeconds: contract.healthCheck.timeoutSeconds };
+  }
+  if (detection) {
+    projected.project = {
+      detection: {
+        ...(detection.enabled !== undefined ? { enabled: detection.enabled } : {}),
+        ...(detection.confidenceThreshold !== undefined ? { confidenceThreshold: detection.confidenceThreshold } : {}),
+        ...(detection.packageManager ? { packageManager: detection.packageManager } : {}),
+        ...(detection.components ? {
+          components: detection.components.slice(0, 64).map((component) => ({
+            id: redactDiagnostic(component.id), root: redactDiagnostic(component.root), role: component.role,
+            runtime: redactDiagnostic(component.runtime), ...(component.framework ? { framework: redactDiagnostic(component.framework) } : {}),
+          })),
+        } : {}),
+        ...(detection.commands ? {
+          commands: detection.commands.slice(0, 64).map((command) => ({
+            name: command.name, bin: redactDiagnostic(command.bin), args: [], cwd: redactDiagnostic(command.cwd), source: redactDiagnostic(command.source),
+          })),
+        } : {}),
+        ...(detection.relevantFiles ? { relevantFiles: detection.relevantFiles.slice(0, 128).map((file) => redactDiagnostic(file)) } : {}),
+      },
+    };
+  }
+  if (contract.verificationGaps) {
+    projected.verificationGaps = contract.verificationGaps.slice(0, 100).map((gap) => ({
+      code: redactDiagnostic(gap.code), detail: redactDiagnostic(gap.detail),
+    }));
+  }
+  if (contract.observability) {
+    projected.observability = {
+      ...(contract.observability.enabled !== undefined ? { enabled: contract.observability.enabled } : {}),
+      ...(contract.observability.propagationHeaders ? {
+        propagationHeaders: contract.observability.propagationHeaders.slice(0, 64).map((header) => redactDiagnostic(header)),
+      } : {}),
+    };
+  }
+  if (contract.dependencies) {
+    projected.dependencies = Object.fromEntries(Object.entries(contract.dependencies).slice(0, 64).map(([name, dependency]) => [
+      redactDiagnostic(name), {
+        mode: dependency.mode,
+        ...(dependency.provider ? { provider: redactDiagnostic(dependency.provider) } : {}),
+      },
+    ]));
+  }
+  return projected;
+}
+
+function safeUrlOrigin(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  try {
+    const origin = new URL(value).origin;
+    return origin === 'null' ? undefined : origin;
+  } catch {
+    return undefined;
+  }
 }
 
 async function executeGenericItems(items: readonly TestPlanItem[], context: ExecutionContext, dependencies: WorkflowDependencies): Promise<readonly ActionResult[]> {
@@ -365,14 +474,23 @@ async function writeGenericArtifacts(input: {
     permissionAuditPath: join(input.outDir, 'permission-audit.jsonl'), generatedPatchPath: join(input.outDir, 'generated-tests.patch'), junitPath: join(input.outDir, 'junit.xml'),
     evidencePath: join(input.outDir, 'evidence-bundle.json'), qualityGatePath: join(input.outDir, 'quality-gate.json'), reportPath: join(input.outDir, 'report.md'), htmlReportPath: join(input.outDir, 'report.html'),
   };
-  await writeFile(paths.testPlanPath, JSON.stringify(input.plan, null, 2));
-  await writeFile(paths.evidencePath, JSON.stringify(input.bundle, null, 2));
-  await writeFile(paths.qualityGatePath, JSON.stringify(input.gate, null, 2));
-  await writeFile(paths.eventsPath, input.runtimeEvents.map((event) => JSON.stringify(event)).join('\n') + (input.runtimeEvents.length ? '\n' : ''));
-  await writeFile(paths.permissionAuditPath, input.runtimeEvents.filter((event) => event.type === 'permission').map((event) => JSON.stringify(event)).join('\n') + (input.runtimeEvents.some((event) => event.type === 'permission') ? '\n' : ''));
+  const safePlan = redactStructured(input.plan);
+  const safeBundle = redactStructured(input.bundle);
+  const safeGate = redactStructured(input.gate);
+  const safeScan = redactStructured(input.scan);
+  const safeResults = redactStructured(input.results);
+  const safeGenerated = redactStructured(input.materialized);
+  const safeSource = redactStructured(input.context.source);
+  const safeContract = projectContractForArtifacts(input.contract);
+  const safeEvents = redactStructured(input.runtimeEvents);
+  await writeFile(paths.testPlanPath, JSON.stringify(safePlan, null, 2));
+  await writeFile(paths.evidencePath, JSON.stringify(safeBundle, null, 2));
+  await writeFile(paths.qualityGatePath, JSON.stringify(safeGate, null, 2));
+  await writeFile(paths.eventsPath, (safeEvents as readonly AgentEvent[]).map((event) => JSON.stringify(event)).join('\n') + (input.runtimeEvents.length ? '\n' : ''));
+  await writeFile(paths.permissionAuditPath, (safeEvents as readonly AgentEvent[]).filter((event) => event.type === 'permission').map((event) => JSON.stringify(event)).join('\n') + (input.runtimeEvents.some((event) => event.type === 'permission') ? '\n' : ''));
   await writeFile(paths.generatedPatchPath, 'generatedPatch' in input.bundle ? String((input.bundle as { generatedPatch: string }).generatedPatch) : '');
-  await writeFile(paths.junitPath, generateJUnit(input.results));
-  await writeFile(paths.runPath, JSON.stringify({ testRunId: input.testRunId, source: input.context.source, revisions: input.workspace.revisions, runtime: { ...input.runtimeMetadata, eventCount: input.runtimeEvents.length }, scan: input.scan, contract: input.contract, decision: input.gate.decision, artifacts: paths, generated: input.materialized, results: input.results }, null, 2));
+  await writeFile(paths.junitPath, generateJUnit(safeResults as readonly ActionResult[]));
+  await writeFile(paths.runPath, JSON.stringify({ testRunId: input.testRunId, source: safeSource, revisions: input.workspace.revisions, runtime: { ...input.runtimeMetadata, eventCount: input.runtimeEvents.length }, scan: safeScan, contract: safeContract, decision: input.gate.decision, artifacts: paths, generated: safeGenerated, results: safeResults }, null, 2));
   return paths;
 }
 

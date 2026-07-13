@@ -33,11 +33,19 @@ test('generic workflow writes all bounded artifacts and always disposes runtime/
   const dependencies: WorkflowDependencies = {
     collectContext: async () => ({
       diffText: 'diff --git a/src/a.ts b/src/a.ts\n+changed', changedPaths: ['src/a.ts'], rawInput: input,
-      source: { type: 'file', repoRoot: workspace.headDir },
+      source: { type: 'file', url: 'https://user:secret@example.test/pr/1', repoRoot: workspace.headDir },
     }),
     workspaceManager: { prepare: async () => workspace },
     scanRepository: async () => ({ rootDir: workspace.headDir, components: [], commands: [], entrypoints: {}, relevantFiles: [], gaps: [] }),
-    resolveDeployContract: async () => ({ app: { name: 'fixture', repoRoot: workspace.headDir }, deploy: { type: 'native' }, entrypoints: { api: { baseUrl: 'http://localhost:3000' } } }),
+    resolveDeployContract: async () => ({
+      app: { name: 'fixture', repoRoot: workspace.headDir },
+      deploy: { type: 'native' },
+      healthCheck: { url: 'https://user:secret@example.test/health', timeoutSeconds: 10 },
+      entrypoints: { api: { baseUrl: 'https://user:secret@example.test/api' } },
+      project: { detection: { enabled: true, packageManager: 'npm', commands: [{ name: 'unit', bin: 'npm', args: ['run', 'test', '--token=obs-secret'], cwd: '.', source: 'package.json#scripts.test' }] } },
+      observability: { enabled: true, propagationHeaders: ['x-ai-test-run-id'], logQuery: { token: 'SUPER_SECRET', endpoint: 'https://user:secret@logs.example.test/query' } },
+      dependencies: { payments: { mode: 'real', provider: 'vault', baseUrl: 'https://user:secret@payments.example.test' } },
+    }),
     createRuntime: () => runtime,
     analyzeChange: async () => ({ summary: 'fixture', riskLevel: 'low', changedFiles: [], impactedApis: [], impactedPages: [], impactedJourneys: [], riskReasons: [] }),
     planGenericTests: async (plannerInput) => {
@@ -62,8 +70,25 @@ test('generic workflow writes all bounded artifacts and always disposes runtime/
     const evidence = JSON.parse(await readFile(join(outDir, 'evidence-bundle.json'), 'utf8')) as { matrix: Array<{ id: string }>; actionResults: Array<{ id: string }> };
     assert.deepEqual(evidence.matrix.map((item) => item.id), ['MOCK-001']);
     assert.deepEqual(evidence.actionResults.map((item) => item.id), ['MOCK-001']);
-    const run = JSON.parse(await readFile(join(outDir, 'run.json'), 'utf8')) as { runtime: { kind: string; required: boolean; eventCount: number } };
+    const runText = await readFile(join(outDir, 'run.json'), 'utf8');
+    const run = JSON.parse(runText) as {
+      runtime: { kind: string; required: boolean; eventCount: number };
+      source?: { url?: string };
+      contract: { app: { name: string; repoRoot?: string }; entrypoints: { api?: { baseUrl: string } }; healthCheck?: { url: string; timeoutSeconds: number }; observability?: { enabled?: boolean; propagationHeaders?: string[]; logQuery?: unknown }; dependencies?: Record<string, { mode: string; provider?: string; baseUrl?: string }>; project?: { detection?: { commands?: Array<{ name: string; bin: string; args: string[]; cwd: string; source: string }> } } };
+    };
     assert.deepEqual(run.runtime, { kind: 'disabled', required: false, eventCount: 1 });
+    assert.doesNotMatch(runText, /user:secret|SUPER_SECRET|obs-secret/);
+    assert.equal(run.source?.url, 'https://[REDACTED]@example.test/pr/1');
+    assert.equal(run.contract.app.repoRoot, '[REDACTED]');
+    assert.deepEqual(run.contract.entrypoints.api, { baseUrl: 'https://example.test' });
+    assert.deepEqual(run.contract.healthCheck, { url: 'https://example.test', timeoutSeconds: 10 });
+    assert.deepEqual(run.contract.observability, { enabled: true, propagationHeaders: ['x-ai-test-run-id'] });
+    assert.deepEqual(run.contract.dependencies, { payments: { mode: 'real', provider: 'vault' } });
+    assert.deepEqual(run.contract.project?.detection?.commands, [{ name: 'unit', bin: 'npm', args: [], cwd: '.', source: 'package.json#scripts.test' }]);
+    const reportText = await readFile(join(outDir, 'report.md'), 'utf8');
+    const htmlReportText = await readFile(join(outDir, 'report.html'), 'utf8');
+    assert.doesNotMatch(reportText, /user:secret|SUPER_SECRET|obs-secret/);
+    assert.doesNotMatch(htmlReportText, /user:secret|SUPER_SECRET|obs-secret/);
   } finally {
     await rm(outDir, { recursive: true, force: true });
   }
@@ -112,6 +137,23 @@ test('generic workflow surfaces cleanup failures instead of returning a merge de
   try {
     await assert.rejects(runWorkflow(input, dependencies), /Workflow cleanup failed/);
   } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test('generic workflow keeps a no-command project reportable instead of throwing', async () => {
+  const repoRoot = await mkdtemp('/tmp/diffguard-empty-repo-');
+  const outDir = await mkdtemp('/tmp/diffguard-empty-report-');
+  const diffPath = fileURLToPath(new URL('../../../examples/pr-diff/coupon-stack.diff', import.meta.url));
+  try {
+    const result = await runWorkflow({
+      diffPath, repoRoot, contractPath: 'auto', mode: 'dry-run', llmMode: 'off', runtimeMode: 'off', browserMock: 'deny', outDir,
+    });
+    assert.equal(result.decision, '需要人工确认');
+    assert.match(await readFile(join(outDir, 'quality-gate.json'), 'utf8'), /no-approved-deterministic-command/);
+    assert.equal(await exists(join(outDir, 'run.json')), true);
+  } finally {
+    await rm(repoRoot, { recursive: true, force: true });
     await rm(outDir, { recursive: true, force: true });
   }
 });
