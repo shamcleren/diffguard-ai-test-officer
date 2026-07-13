@@ -9,6 +9,7 @@ reports/report.md
 reports/bkmonitor-pr/
 reports/bkmonitor-*/
 reports/mr*/
+reports/pr-1684*/
 reports/*.zip
 reports/*.webm
 reports/*.png

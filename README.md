@@ -95,14 +95,27 @@ npm run agent -- run --diff examples/pr-diff/coupon-stack.diff --contract ai-tes
 - `off`：完全不调用 LLM。
 - `required`：LLM 缺失、请求失败或 schema 校验失败时中断运行。
 
-如果要接本地 codeagent，可设置：
+### Runtime 选择与安全边界
+
+规划 runtime 默认优先使用本机 CodeBuddy ACP；只有 CodeBuddy 不可用且配置了 API key 时，`--runtime auto` 才回退到 OpenAI-compatible API。也可以显式关闭 runtime，只保留确定性规则规划：
 
 ```bash
-LLM_PROVIDER=codeagent
-CODEAGENT_COMMAND="your-codeagent-json-command"
+# 本机 CodeBuddy（命令值是可执行文件路径或 PATH 中的名称）
+CODEBUDDY_COMMAND=/path/to/codebuddy \
+  npm run agent -- run --diff examples/pr-diff/coupon-stack.diff --contract auto --runtime codebuddy-acp --llm off
+
+# auto：CodeBuddy → OpenAI-compatible API → deterministic fallback
+npm run agent -- run --pr-url https://github.com/TencentBlueKing/bk-aidev/pull/1684 \
+  --contract auto --runtime auto --llm auto --mode dry-run
+
+# 完全离线的规则规划
+npm run agent -- run --diff examples/pr-diff/coupon-stack.diff \
+  --contract auto --runtime off --llm off --mode dry-run
 ```
 
-该命令会从 stdin 读取 `{ task, systemPrompt, userPrompt }`，并向 stdout 输出符合 schema 的 JSON。
+CodeBuddy 通过官方 ACP stdio 协议连接，客户端不声明文件系统或终端代理能力；权限请求默认拒绝，模型只能返回 schema 校验后的 TestPlan。生成文件只能写入隔离 workspace 的 `.diffguard/generated`，不会自动修改业务源码、提交或推送。ACP 事件、权限决定和 runtime 元数据分别写入 `agent-events.jsonl`、`permission-audit.jsonl` 和 `run.json`。
+
+OpenAI-compatible API 仍可通过 `LLM_PROVIDER`、`LLM_BASE_URL`、`LLM_MODEL` 与 `LLM_API_KEY`（或 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`）配置；`--runtime openai-compatible` 会要求 API runtime，`--runtime auto` 才允许回退。
 
 ## GitHub PR 场景
 
@@ -117,6 +130,18 @@ npm run agent -- run \
 ```
 
 传入 `/pulls` 列表时，DiffGuard 会取当前第一个 open PR 作为场景；传入 `/pull/<number>` 时会固定采集该 PR。公开仓库无需 token；如果遇到 GitHub rate limit，可设置 `GITHUB_TOKEN`。
+
+PR#1684 的可复验入口：
+
+```bash
+# 默认先执行不调用 ACP/LLM、也不执行测试动作的 contract auto dry-run
+npm run accept:pr1684
+
+# 在本机 CodeBuddy 可用时追加真实 ACP + execute；缺少可执行文件时明确 SKIP
+DIFFGUARD_ACCEPT_LIVE=1 CODEBUDDY_COMMAND=codebuddy npm run accept:pr1684
+```
+
+脚本的 offline-runtime 阶段仍需要只读获取 PR 元数据和 diff；它关闭模型与执行动作，不会把网络不可用或缺少运行时伪装成通过。live 阶段使用 `--browser-mock allow` 仅允许 TestPlan/契约明确的浏览器 mock，并在报告中披露未覆盖真实后端集成的缺口。需要把 live 缺失视为失败时设置 `DIFFGUARD_ACCEPT_LIVE_REQUIRED=1`。
 
 ## Gongfeng / GitLab MR 场景
 
@@ -157,6 +182,22 @@ cat reports/report.md
 ```
 
 HTML 报告会同步写入 `reports/report.html`，并展示 `quality-gate.json` 中的决策依据和验证缺口，适合直接作为自动化验证产物归档或打开审阅。
+
+通用 PR workflow 的输出目录（例如 `reports/pr-1684`）以 `run.json` 为索引，通常包含：
+
+```text
+run.json                 # 来源、base/head revision、runtime、决策和 artifact 路径
+test-plan.json           # schema 校验后的原生/API/浏览器/mock 计划
+agent-events.jsonl       # 有界 ACP/API 事件
+permission-audit.jsonl   # 权限事件子集
+generated-tests.patch    # 仅 test/fixture/mock 生成物的 patch
+junit.xml                # 每个 action 的状态和证据链接
+evidence-bundle.json     # 脱敏后的请求、进程、截图/trace/video 索引
+quality-gate.json        # 建议合并 / 不建议合并 / 需要人工确认
+report.md / report.html  # 面向审阅者的结论和缺口
+```
+
+`--ci` 将质量门禁映射为进程码：`不建议合并` 为 1，`需要人工确认` 为 2，`建议合并` 为 0；默认本地探索模式仍保持进程码 0 并打印决策。
 
 可以单独运行浏览器 E2E：
 
