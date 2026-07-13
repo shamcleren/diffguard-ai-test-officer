@@ -1,0 +1,306 @@
+import crypto from 'node:crypto';
+import { unlink, writeFile } from 'node:fs/promises';
+import { isAbsolute, relative, resolve, win32 } from 'node:path';
+import type { CommandSpec as PlannedCommand, TestPlanItem } from '../planners/testPlan.js';
+import type { CommandResult, CommandRunner } from '../workspace/commandRunner.js';
+import type { WorkspaceRevision } from '../workspace/workspaceManager.js';
+import type { ActionResult, ActionRun, ProcessEvidence } from './actionResult.js';
+import type { ExecutionSandbox, ExecutionSandboxProvider } from './executionSandbox.js';
+import type { ActionRunner, ExecutionContext } from './runnerRegistry.js';
+
+export interface IsolationCapabilities {
+  sourceWriteIsolation: boolean;
+  networkIsolation: boolean;
+  secretIsolation: boolean;
+}
+
+export interface SandboxedCommandRequest {
+  sandbox: ExecutionSandbox;
+  command: PlannedCommand;
+  env: Record<string, string>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+export interface SandboxedCommandExecutor {
+  readonly capabilities: Readonly<IsolationCapabilities>;
+  execute(request: SandboxedCommandRequest): Promise<CommandResult>;
+}
+
+export interface TrustedEnvResolver {
+  resolve(keys: readonly string[]): Promise<Record<string, string>>;
+}
+
+export interface NativeActionRunnerOptions {
+  sandboxProvider: ExecutionSandboxProvider;
+  executor: SandboxedCommandExecutor;
+  envResolver: TrustedEnvResolver;
+}
+
+interface RevisionOutcome {
+  revision: WorkspaceRevision;
+  run: ActionRun;
+  process?: ProcessEvidence;
+  result?: CommandResult;
+  integrityFailed?: boolean;
+  environmentFailure?: 'sandbox' | 'execution' | 'timeout' | 'cleanup';
+}
+
+export class NativeActionRunner implements ActionRunner {
+  constructor(private readonly options: NativeActionRunnerOptions) {}
+
+  async run(item: TestPlanItem, context: ExecutionContext): Promise<ActionResult> {
+    if (item.action.kind !== 'native') throw new Error('NativeActionRunner received a non-native action.');
+    if (!hasRequiredCapabilities(this.options.executor.capabilities)) {
+      return failure(item, 'not_run', 'environment', 'Required native execution isolation capabilities are unavailable.');
+    }
+
+    let env: Record<string, string>;
+    try {
+      env = await resolveTrustedEnv(this.options.envResolver, item.action.command.envKeys);
+    } catch {
+      return failure(item, 'not_run', 'environment', 'Approved native execution environment could not be resolved.');
+    }
+
+    const revisions: WorkspaceRevision[] = item.comparison === 'base-head' ? ['base', 'head'] : ['head'];
+    const outcomes: RevisionOutcome[] = [];
+    for (const revision of revisions) {
+      outcomes.push(await this.executeRevision(item, context, revision, env));
+    }
+    return classify(item, outcomes);
+  }
+
+  private async executeRevision(
+    item: TestPlanItem,
+    context: ExecutionContext,
+    revision: WorkspaceRevision,
+    env: Record<string, string>,
+  ): Promise<RevisionOutcome> {
+    if (item.action.kind !== 'native') throw new Error('Native action changed during execution.');
+    let sandbox: ExecutionSandbox | undefined;
+    let result: CommandResult | undefined;
+    let integrityFailed = false;
+    let environmentFailure: RevisionOutcome['environmentFailure'];
+    try {
+      sandbox = await this.options.sandboxProvider.create(context.workspace, revision, item.id);
+      validateRelativeCwd(sandbox.checkoutDir, item.action.command.cwd);
+      result = await this.options.executor.execute({
+        sandbox,
+        command: item.action.command,
+        env,
+        timeoutMs: item.timeoutMs,
+        ...(context.signal ? { signal: context.signal } : {}),
+      });
+      if (result.timedOut) environmentFailure = 'timeout';
+      const audit = await sandbox.auditIntegrity();
+      if (!audit.clean) integrityFailed = true;
+    } catch {
+      environmentFailure = sandbox ? 'execution' : 'sandbox';
+    } finally {
+      if (sandbox) {
+        try {
+          await sandbox.cleanup();
+        } catch {
+          environmentFailure = 'cleanup';
+        }
+      }
+    }
+
+    const expected = item.action.expectedExitCode;
+    const status = environmentFailure ? 'not_run' : integrityFailed || !result || result.exitCode !== expected ? 'failed' : 'passed';
+    const run: ActionRun = {
+      revision,
+      status,
+      ...(result ? { exitCode: result.exitCode, durationMs: safeDuration(result.durationMs), ...(result.timedOut ? { timedOut: true } : {}) } : { durationMs: 0 }),
+    };
+    const process = result && sandbox ? processEvidence(revision, item.action.command, sandbox, result) : undefined;
+    return { revision, run, ...(process ? { process } : {}), ...(result ? { result } : {}), ...(integrityFailed ? { integrityFailed: true } : {}), ...(environmentFailure ? { environmentFailure } : {}) };
+  }
+}
+
+export interface DockerSandboxedCommandExecutorOptions {
+  image: string;
+  run: CommandRunner;
+  dockerBin?: string;
+  name?: () => string;
+  user?: string;
+  memory?: string;
+  cpus?: string;
+  pidsLimit?: number;
+}
+
+export class DockerSandboxedCommandExecutor implements SandboxedCommandExecutor {
+  readonly capabilities = Object.freeze({ sourceWriteIsolation: true, networkIsolation: true, secretIsolation: true });
+  private readonly dockerBin: string;
+
+  constructor(private readonly options: DockerSandboxedCommandExecutorOptions) {
+    if (!/^[A-Za-z0-9._/:+-]+@sha256:[0-9a-f]{64}$/i.test(options.image)) {
+      throw new Error('Native Docker executor requires an image pinned by sha256 digest.');
+    }
+    this.dockerBin = options.dockerBin ?? 'docker';
+  }
+
+  async execute(request: SandboxedCommandRequest): Promise<CommandResult> {
+    const relativeCwd = validateRelativeCwd(request.sandbox.checkoutDir, request.command.cwd);
+    const name = this.options.name?.() ?? `diffguard-${crypto.randomUUID()}`;
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name)) throw new Error('Docker execution name is invalid.');
+    const envFile = resolve(request.sandbox.rootDir, `.env-${crypto.randomUUID()}`);
+    const envText = serializeEnv(request.env);
+    await writeFile(envFile, envText, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    const mount = `type=bind,src=${request.sandbox.checkoutDir},dst=/workspace,rw`;
+    const workdir = relativeCwd === '.' ? '/workspace' : `/workspace/${relativeCwd}`;
+    const args = [
+      'run', '--rm', '--name', name,
+      '--network', 'none',
+      '--read-only',
+      '--cap-drop', 'ALL',
+      '--security-opt', 'no-new-privileges',
+      '--pids-limit', String(this.options.pidsLimit ?? 256),
+      '--memory', this.options.memory ?? '1g',
+      '--cpus', this.options.cpus ?? '1',
+      '--user', this.options.user ?? '65532:65532',
+      '--tmpfs', '/tmp:rw,noexec,nosuid,size=268435456',
+      '--mount', mount,
+      '--env-file', envFile,
+      '--workdir', workdir,
+      this.options.image,
+      request.command.bin,
+      ...request.command.args,
+    ];
+    try {
+      return await this.options.run({
+        bin: this.dockerBin,
+        args,
+        cwd: request.sandbox.checkoutDir,
+        timeoutMs: request.timeoutMs,
+      });
+    } finally {
+      await unlink(envFile).catch(() => undefined);
+      await this.options.run({
+        bin: this.dockerBin,
+        args: ['rm', '--force', '--', name],
+        cwd: request.sandbox.checkoutDir,
+        timeoutMs: Math.min(request.timeoutMs, 10_000),
+      }).catch(() => undefined);
+    }
+  }
+}
+
+export class UnsupportedSandboxedCommandExecutor implements SandboxedCommandExecutor {
+  readonly capabilities = Object.freeze({ sourceWriteIsolation: false, networkIsolation: false, secretIsolation: false });
+  async execute(): Promise<CommandResult> {
+    throw new Error('No strong native execution sandbox is configured.');
+  }
+}
+
+function classify(item: TestPlanItem, outcomes: RevisionOutcome[]): ActionResult {
+  const baseOutcome = outcomes.find((outcome) => outcome.revision === 'base');
+  const headOutcome = outcomes.find((outcome) => outcome.revision === 'head');
+  const evidence = { processes: outcomes.flatMap((outcome) => outcome.process ? [outcome.process] : []) };
+  const common = {
+    id: item.id,
+    title: item.title,
+    risk: item.risk.level,
+    ...(baseOutcome ? { base: baseOutcome.run } : {}),
+    ...(headOutcome ? { head: headOutcome.run } : {}),
+    evidence,
+  };
+  const environment = outcomes.find((outcome) => outcome.environmentFailure);
+  if (environment) {
+    const reason = environment.environmentFailure === 'cleanup'
+      ? 'Native execution sandbox cleanup failed.'
+      : environment.environmentFailure === 'timeout'
+        ? 'Native execution timed out.'
+        : 'Native execution environment could not be established.';
+    return { ...common, status: environment.environmentFailure === 'cleanup' ? 'failed' : 'not_run', category: 'environment', reason };
+  }
+  if (outcomes.some((outcome) => outcome.integrityFailed)) {
+    return { ...common, status: 'failed', category: 'test', reason: 'Native execution mutated tracked source or repository state.' };
+  }
+  if (!headOutcome?.result) return { ...common, status: 'not_run', category: 'environment', reason: 'Head execution evidence is unavailable.' };
+  if (headOutcome.run.status === 'passed') return { ...common, status: 'passed' };
+  if (!baseOutcome?.result) return { ...common, status: 'failed', category: 'test', reason: 'Native command failed on the PR head.' };
+  if (baseOutcome.run.status === 'passed') {
+    return { ...common, status: 'failed', category: 'test', reason: 'Native command passed on base and failed on the PR head.' };
+  }
+  if (failureFingerprint(baseOutcome.result) !== failureFingerprint(headOutcome.result)) {
+    return { ...common, status: 'failed', category: 'test', reason: 'The PR head introduced a distinct native command failure.' };
+  }
+  return { ...common, status: 'failed', category: 'baseline', reason: 'The same native command failure exists on base and head.' };
+}
+
+function failureFingerprint(result: CommandResult): string {
+  return crypto.createHash('sha256').update(`${result.exitCode}\0${result.stdout}\0${result.stderr}`).digest('hex');
+}
+
+function processEvidence(
+  revision: WorkspaceRevision,
+  command: PlannedCommand,
+  sandbox: ExecutionSandbox,
+  result: CommandResult,
+): ProcessEvidence {
+  return {
+    revision,
+    bin: command.bin,
+    args: [...command.args],
+    cwd: validateRelativeCwd(sandbox.checkoutDir, command.cwd),
+    exitCode: result.exitCode,
+    durationMs: safeDuration(result.durationMs),
+    ...(result.timedOut ? { timedOut: true } : {}),
+    ...(result.stdout ? { stdout: result.stdout } : {}),
+    ...(result.stderr ? { stderr: result.stderr } : {}),
+  };
+}
+
+function failure(
+  item: TestPlanItem,
+  status: ActionResult['status'],
+  category: NonNullable<ActionResult['category']>,
+  reason: string,
+): ActionResult {
+  return { id: item.id, title: item.title, risk: item.risk.level, status, category, reason, evidence: {} };
+}
+
+function hasRequiredCapabilities(capabilities: Readonly<IsolationCapabilities>): boolean {
+  return capabilities.sourceWriteIsolation && capabilities.networkIsolation && capabilities.secretIsolation;
+}
+
+async function resolveTrustedEnv(resolver: TrustedEnvResolver, keys: readonly string[]): Promise<Record<string, string>> {
+  const uniqueKeys = [...new Set(keys)];
+  const resolved = await resolver.resolve(uniqueKeys);
+  const result: Record<string, string> = {};
+  for (const key of uniqueKeys) {
+    if (!Object.hasOwn(resolved, key) || typeof resolved[key] !== 'string') {
+      throw new Error('Trusted environment resolver did not return an approved key.');
+    }
+    if (/[\0\r\n]/.test(resolved[key] as string)) throw new Error('Trusted environment contains an invalid value.');
+    result[key] = resolved[key] as string;
+  }
+  if (Object.keys(resolved).some((key) => !uniqueKeys.includes(key))) {
+    throw new Error('Trusted environment resolver returned an unrequested key.');
+  }
+  return result;
+}
+
+function validateRelativeCwd(checkoutDir: string, cwd: string): string {
+  if (isAbsolute(cwd) || win32.isAbsolute(cwd) || cwd.includes('\\') || cwd.includes('\0') || cwd.includes('\r') || cwd.includes('\n')) {
+    throw new Error('Native command cwd must be a safe relative path.');
+  }
+  const target = resolve(checkoutDir, cwd || '.');
+  const path = relative(checkoutDir, target);
+  if (path.startsWith('..') || isAbsolute(path)) throw new Error('Native command cwd escapes the execution sandbox.');
+  return path || '.';
+}
+
+function serializeEnv(env: Record<string, string>): string {
+  return Object.entries(env).sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => {
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key) || /[\0\r\n]/.test(value)) {
+      throw new Error('Docker environment contains an invalid key or value.');
+    }
+    return `${key}=${value}`;
+  }).join('\n');
+}
+
+function safeDuration(value: number): number {
+  return Number.isFinite(value) && value >= 0 ? value : 0;
+}

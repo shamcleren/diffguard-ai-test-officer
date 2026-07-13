@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createCommandRunner, type CommandRunner } from '../workspace/commandRunner.js';
+import type { WorkspaceHandle } from '../workspace/workspaceManager.js';
+import { GitWorktreeExecutionSandboxProvider } from './executionSandbox.js';
+
+test('execution sandbox checks out the exact revision and contains tracked source mutation', async () => {
+  const fixture = await gitFixture();
+  try {
+    const workspace = fakeWorkspace(fixture.root, fixture.repo, fixture.headSha);
+    await mkdir(workspace.generatedDir, { recursive: true });
+    await writeFile(join(workspace.generatedDir, 'generated.test.js'), 'export default true;\n');
+    const provider = new GitWorktreeExecutionSandboxProvider({ run: fixture.run, nonce: () => 'nonce-one' });
+    const sandbox = await provider.create(workspace, 'head', 'NATIVE-001');
+
+    assert.equal(sandbox.revision, fixture.headSha);
+    assert.equal(await readFile(join(sandbox.checkoutDir, 'version.txt'), 'utf8'), 'head\n');
+    assert.equal(
+      await readFile(join(sandbox.checkoutDir, '.diffguard', 'generated', 'generated.test.js'), 'utf8'),
+      'export default true;\n',
+    );
+    await writeFile(join(sandbox.checkoutDir, 'version.txt'), 'mutated\n');
+
+    const audit = await sandbox.auditIntegrity();
+    assert.equal(audit.clean, false);
+    assert.match(audit.reason ?? '', /tracked source mutation/i);
+    assert.equal(await readFile(join(fixture.repo, 'version.txt'), 'utf8'), 'head\n');
+
+    await sandbox.cleanup();
+    await sandbox.cleanup();
+    await assert.rejects(access(sandbox.rootDir), /ENOENT/);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('execution sandbox fails closed for local or unverified revisions', async () => {
+  const fixture = await gitFixture();
+  try {
+    const provider = new GitWorktreeExecutionSandboxProvider({ run: fixture.run });
+    await assert.rejects(provider.create({ ...fakeWorkspace(fixture.root, fixture.repo, fixture.headSha), revisions: {} }, 'head', 'NATIVE-001'), /exact revision/i);
+    await assert.rejects(provider.create({ ...fakeWorkspace(fixture.root, fixture.repo, fixture.headSha), revisions: { head: 'f'.repeat(40) } }, 'head', 'NATIVE-001'), /revision|worktree/i);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+async function gitFixture(): Promise<{ root: string; repo: string; headSha: string; run: CommandRunner }> {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-exec-sandbox-'));
+  const repo = join(root, 'repo');
+  await mkdir(repo);
+  const run = createCommandRunner({ approvedRoots: [root] });
+  await git(run, repo, ['init']);
+  await git(run, repo, ['config', 'user.email', 'test@example.com']);
+  await git(run, repo, ['config', 'user.name', 'DiffGuard']);
+  await writeFile(join(repo, 'version.txt'), 'base\n');
+  await git(run, repo, ['add', 'version.txt']);
+  await git(run, repo, ['commit', '-m', 'base']);
+  await writeFile(join(repo, 'version.txt'), 'head\n');
+  await git(run, repo, ['commit', '-am', 'head']);
+  const headSha = (await git(run, repo, ['rev-parse', 'HEAD'])).stdout.trim();
+  return { root, repo, headSha, run };
+}
+
+async function git(run: CommandRunner, cwd: string, args: string[]) {
+  const result = await run({ bin: 'git', args, cwd, timeoutMs: 10_000 });
+  assert.equal(result.exitCode, 0, result.stderr);
+  return result;
+}
+
+function fakeWorkspace(rootDir: string, repoDir: string, headRevision: string): WorkspaceHandle {
+  return {
+    rootDir, repoDir, headDir: repoDir, headRevision, revisions: { head: headRevision },
+    generatedDir: join(repoDir, '.diffguard', 'generated'), source: { type: 'github-pr', prNumber: 1, cloneUrl: 'https://example.test/repo.git' },
+    resolveGenerated: () => '', preflightGenerated: async () => '', removeGenerated: async () => undefined,
+    markExecutionStarted: () => undefined, writeGenerated: async () => '', cleanup: async () => undefined,
+  };
+}
