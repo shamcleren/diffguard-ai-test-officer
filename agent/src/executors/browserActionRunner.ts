@@ -251,7 +251,7 @@ export class BrowserActionRunner implements ActionRunner {
       if (browserContext?.tracing && traceStarted) {
         try {
           const tracePath = await safeArtifactPath(context.evidenceRoot, item.id, 'trace.zip');
-          await browserContext.tracing.stop({ path: tracePath });
+          await settleCleanup(Promise.resolve().then(() => browserContext!.tracing!.stop({ path: tracePath })), boundedCleanupMs(scope.deadline));
           if (wantsEvidence(item, 'browser-trace') && await isBoundedEvidenceFile(tracePath, context.evidenceRoot)) files.push({ kind: 'trace', path: tracePath });
           else await removeEvidenceFile(tracePath, context.evidenceRoot);
         } catch { /* trace shutdown is best effort but always attempted */ }
@@ -259,9 +259,11 @@ export class BrowserActionRunner implements ActionRunner {
       await closeOwned();
       if (video) {
         try {
-          const path = await video.path();
-          if (result.status === 'failed' && await isBoundedEvidenceFile(path, context.evidenceRoot)) files.push({ kind: 'video', path });
-          else await removeEvidenceFile(path, context.evidenceRoot);
+          const path = await settleValue(Promise.resolve().then(() => video!.path()), boundedCleanupMs(scope.deadline));
+          if (path !== undefined) {
+            if (result.status === 'failed' && await isBoundedEvidenceFile(path, context.evidenceRoot)) files.push({ kind: 'video', path });
+            else await removeEvidenceFile(path, context.evidenceRoot);
+          }
         } catch { /* video is optional evidence */ }
       }
       // A service implementation is an optional external seam: contain both
@@ -503,6 +505,8 @@ function isConsoleLike(value: RequestLike | ConsoleLike | PageErrorLike): value 
 function isPageErrorLike(value: RequestLike | ConsoleLike | PageErrorLike): value is PageErrorLike { return typeof (value as PageErrorLike).message === 'string'; }
 function boundConsoleText(value: string): string { return Buffer.byteLength(value, 'utf8') <= 16_384 ? value : Buffer.from(value, 'utf8').subarray(0, 16_384).toString('utf8'); }
 function settleCleanup(operation: Promise<void>, timeoutMs: number): Promise<void> { return new Promise((resolvePromise) => { let settled = false; const finish = (): void => { if (settled) return; settled = true; clearTimeout(timer); resolvePromise(); }; const timer = setTimeout(finish, Math.max(1, timeoutMs)); operation.then(finish, finish); }); }
+function settleValue<T>(operation: Promise<T>, timeoutMs: number): Promise<T | undefined> { return new Promise((resolvePromise) => { let settled = false; const finish = (value?: T): void => { if (settled) return; settled = true; clearTimeout(timer); resolvePromise(value); }; const timer = setTimeout(() => finish(), Math.max(1, timeoutMs)); operation.then((value) => finish(value), () => finish()); }); }
+function boundedCleanupMs(deadline: number): number { return Math.min(5_000, remainingMs(deadline)); }
 function safeJsonOrText(raw: string): JsonValue | string { try { return parsePlainJson(raw); } catch { return '[REDACTED]'; } }
 function wantsEvidence(item: TestPlanItem, kind: string): boolean { return item.evidence.some((entry) => (typeof entry === 'string' ? entry : entry.kind) === kind); }
 

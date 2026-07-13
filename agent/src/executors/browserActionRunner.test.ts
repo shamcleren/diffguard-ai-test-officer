@@ -202,6 +202,26 @@ test('browser runner contains a synchronous service stop failure', async () => {
   assert.equal(result.status, 'passed');
 });
 
+test('browser runner bounds hanging trace shutdown', async () => {
+  const fake = new FakeBrowser({ hangTrace: true });
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const started = Date.now();
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({ timeoutMs: 50, evidence: ['browser-trace'] }), context(root));
+  assert.equal(result.status, 'passed');
+  assert.ok(Date.now() - started < 500);
+});
+
+test('browser runner bounds hanging video finalization', async () => {
+  const fake = new FakeBrowser({ hangVideo: true });
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const started = Date.now();
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({ timeoutMs: 50, steps: [{ op: 'assertText', locator: { by: 'text', value: 'Result' }, value: 'wrong' }] }), context(root));
+  assert.equal(result.status, 'failed');
+  assert.ok(Date.now() - started < 500);
+});
+
 function browserItem(overrides: Partial<Extract<TestPlanItem['action'], { kind: 'browser' }>> & { timeoutMs?: number; evidence?: TestPlanItem['evidence'] } = {}): TestPlanItem {
   const { timeoutMs, evidence, ...action } = overrides;
   return {
@@ -237,9 +257,11 @@ class FakeBrowser {
   readonly browser = { closed: false, newContext: async (options: { baseURL: string; serviceWorkers: 'block'; recordVideo?: { dir: string } }) => { if (options.recordVideo) this.context.enableVideo(options.recordVideo.dir, (path) => { this.videoPath = path; }); return this.context; }, close: async () => { this.lifecycle.push('browser'); this.browser.closed = true; } };
   readonly provider: BrowserProvider = { launch: async () => this.browser };
 
-  constructor(options: { blockGoto?: boolean; video?: boolean } = {}) {
+  constructor(options: { blockGoto?: boolean; video?: boolean; hangTrace?: boolean; hangVideo?: boolean } = {}) {
     this.page.blockGoto = options.blockGoto ?? false;
     this.page.emitConsole = true;
+    this.context.tracing.hangStop = Boolean(options.hangTrace);
+    this.context.hangVideo = Boolean(options.hangVideo);
     void options.video;
   }
 }
@@ -247,8 +269,10 @@ class FakeBrowser {
 class FakeTracing {
   started = false;
   stopped = false;
+  hangStop = false;
   async start(): Promise<void> { this.started = true; }
   async stop(options: { path?: string } = {}): Promise<void> {
+    if (this.hangStop) await new Promise<void>(() => undefined);
     this.stopped = true;
     if (options.path) await writeFile(options.path, 'trace');
   }
@@ -258,9 +282,10 @@ class FakeContext {
   readonly tracing = new FakeTracing();
   readonly routes: string[] = [];
   closed = false;
+  hangVideo = false;
   private videoPath?: string;
   constructor(readonly page: FakePage, private readonly lifecycle: string[] = []) {}
-  enableVideo(dir: string, setPath: (path: string) => void): void { this.videoPath = join(dir, 'fake-video.webm'); this.page.videoHandle = { path: async () => { await writeFile(this.videoPath as string, 'video'); setPath(this.videoPath as string); return this.videoPath as string; } }; }
+  enableVideo(dir: string, setPath: (path: string) => void): void { this.videoPath = join(dir, 'fake-video.webm'); this.page.videoHandle = { path: async () => { if (this.hangVideo) await new Promise<void>(() => undefined); await writeFile(this.videoPath as string, 'video'); setPath(this.videoPath as string); return this.videoPath as string; } }; }
   async newPage(): Promise<FakePage> { return this.page; }
   async route(pattern: string, handler: (route: RouteLike) => Promise<void>): Promise<void> {
     this.routes.push(pattern);
