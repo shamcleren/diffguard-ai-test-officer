@@ -224,7 +224,7 @@ export class BrowserActionRunner implements ActionRunner {
       if (!allowPrivate) throw new BrowserEnvironmentError();
       return;
     }
-    const addresses = await raceAbort(resolver(hostname), signal);
+    const addresses = await raceAbort(resolver(stripIpv6Brackets(hostname)), signal);
     if (addresses.length === 0 || addresses.some((entry) => !isAllowedNetworkAddress(entry.address, { allowPrivate }))) {
       throw new BrowserEnvironmentError();
     }

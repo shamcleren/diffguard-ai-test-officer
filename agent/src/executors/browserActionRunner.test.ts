@@ -80,6 +80,21 @@ test('browser runner re-resolves every navigation and fails closed on DNS rebind
   assert.deepEqual(fake.page.calls.map((call) => call[0]), ['goto']);
 });
 
+test('browser runner strips IPv6 brackets before calling an injected resolver', async () => {
+  const fake = new FakeBrowser();
+  const hostnames: string[] = [];
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({
+    provider: fake.provider,
+    resolve: async (hostname) => { hostnames.push(hostname); return [{ address: '2001:4860:4860::8888' }]; },
+  }).run(browserItem({ baseUrl: 'http://[2001:4860:4860::8888]', steps: [{ op: 'goto', path: '/' }] }), {
+    ...context(root), allowedOrigins: ['http://[2001:4860:4860::8888]'], networkPolicy: { allowPrivate: true },
+  });
+  assert.equal(result.status, 'passed');
+  assert.deepEqual(hostnames, ['2001:4860:4860::8888', '2001:4860:4860::8888']);
+});
+
 test('browser runner abort closes page, context, and browser and does not write late evidence', async () => {
   const fake = new FakeBrowser({ blockGoto: true });
   const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
