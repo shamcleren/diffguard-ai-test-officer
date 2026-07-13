@@ -105,6 +105,38 @@ test('timeout terminates the owned child and grandchild on POSIX', { skip: proce
   }
 });
 
+test('external abort terminates the owned process group and rejects without returning a result', { skip: process.platform === 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-command-abort-'));
+  const pidFile = join(root, 'pid');
+  try {
+    const run = createCommandRunner({ approvedRoots: [root] });
+    const controller = new AbortController();
+    const execution = run({
+      bin: process.execPath,
+      args: ['-e', "require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)", pidFile],
+      cwd: root,
+      timeoutMs: 2_000,
+      signal: controller.signal,
+    });
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      try {
+        await readFile(pidFile, 'utf8');
+        break;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+    }
+    const started = Date.now();
+    controller.abort();
+    await assert.rejects(execution, /aborted/i);
+    assert(Date.now() - started < 1_000);
+    const pid = Number.parseInt(await readFile(pidFile, 'utf8'), 10);
+    assert.equal(isRunning(pid), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('a process that exits successfully after the deadline is still timed out', async () => {
   const root = await mkdtemp(join(tmpdir(), 'diffguard-command-'));
   try {

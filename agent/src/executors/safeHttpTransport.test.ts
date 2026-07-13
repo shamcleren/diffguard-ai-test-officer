@@ -246,6 +246,20 @@ test('safe HTTP transport rejects SSRF address classes, mixed DNS and userinfo b
   await mixed.close();
 });
 
+test('safe HTTP transport rejects raw leading, trailing, and Unicode whitespace in URLs', async () => {
+  const transport = new UndiciSafeHttpTransport({ resolve: async () => [{ address: '127.0.0.1', family: 4 }] });
+  try {
+    for (const url of [' http://whitespace.test/', 'http://whitespace.test/ ', '\u2003http://whitespace.test/', 'http://whitespace.test/\u2003']) {
+      await assert.rejects(transport.request({
+        method: 'GET', url, allowedOrigins: ['http://whitespace.test'],
+        networkPolicy: { allowPrivate: true }, timeoutMs: 200,
+      }), /invalid|whitespace/i, url);
+    }
+  } finally {
+    await transport.close();
+  }
+});
+
 test('safe HTTP transport enforces response content type and streaming byte cap', async () => {
   const fixture = await listen((request, response) => {
     response.setHeader('content-type', request.url === '/text' ? 'text/html' : 'application/json');

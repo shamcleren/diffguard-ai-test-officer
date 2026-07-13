@@ -4,6 +4,8 @@ import { isAbsolute, relative, resolve, win32 } from 'node:path';
 import type { CommandSpec as PlannedCommand, TestPlanItem } from '../planners/testPlan.js';
 import type { CommandResult, CommandRunner } from '../workspace/commandRunner.js';
 import type { WorkspaceRevision } from '../workspace/workspaceManager.js';
+import { createDiagnosticSanitizer, type DiagnosticSanitizer } from '../runtime/diagnosticSanitizer.js';
+import { ACTION_RESULT_LIMITS } from './actionResult.js';
 import type { ActionResult, ActionRun, ProcessEvidence } from './actionResult.js';
 import type { ExecutionSandbox, ExecutionSandboxProvider } from './executionSandbox.js';
 import type { ActionRunner, ExecutionContext } from './runnerRegistry.js';
@@ -116,7 +118,7 @@ export class NativeActionRunner implements ActionRunner {
       status,
       ...(result ? { exitCode: result.exitCode, durationMs: safeDuration(result.durationMs), ...(result.timedOut ? { timedOut: true } : {}) } : { durationMs: 0 }),
     };
-    const process = result && sandbox ? processEvidence(revision, item.action.command, sandbox, result) : undefined;
+    const process = result && sandbox ? processEvidence(revision, item.action.command, sandbox, result, createExecutionSanitizer(env)) : undefined;
     return { revision, run, ...(process ? { process } : {}), ...(result ? { result } : {}), ...(integrityFailed ? { integrityFailed: true } : {}), ...(environmentFailure ? { environmentFailure } : {}) };
   }
 }
@@ -145,6 +147,7 @@ export class DockerSandboxedCommandExecutor implements SandboxedCommandExecutor 
 
   async execute(request: SandboxedCommandRequest): Promise<CommandResult> {
     const relativeCwd = validateRelativeCwd(request.sandbox.checkoutDir, request.command.cwd);
+    validateDockerMountSource(request.sandbox.checkoutDir);
     const name = this.options.name?.() ?? `diffguard-${crypto.randomUUID()}`;
     if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name)) throw new Error('Docker execution name is invalid.');
     const envFile = resolve(request.sandbox.rootDir, `.env-${crypto.randomUUID()}`);
@@ -173,14 +176,17 @@ export class DockerSandboxedCommandExecutor implements SandboxedCommandExecutor 
     let result: CommandResult | undefined;
     let executionFailure: Error | undefined;
     try {
+      if (request.signal?.aborted) throw abortError();
       result = await this.options.run({
         bin: this.dockerBin,
         args,
         cwd: request.sandbox.checkoutDir,
         timeoutMs: request.timeoutMs,
+        ...(request.signal ? { signal: request.signal } : {}),
       });
     } catch {
-      executionFailure = new Error('Docker execution command failed.');
+      if (request.signal?.aborted) executionFailure = abortError();
+      else executionFailure = new Error('Docker execution command failed.');
     }
 
     const cleanupFailures: Error[] = [];
@@ -201,6 +207,10 @@ export class DockerSandboxedCommandExecutor implements SandboxedCommandExecutor 
       cleanupFailures.push(new Error('Docker container cleanup failed.'));
     }
 
+    // The caller's cancellation remains authoritative even when cleanup also
+    // reports a failure; never turn an external abort into a generic cleanup
+    // diagnostic or return a successful result after cancellation.
+    if (request.signal?.aborted) throw abortError();
     if (cleanupFailures.length > 0) {
       const cleanupFailure = new AggregateError(cleanupFailures, 'Docker container cleanup failed.');
       if (executionFailure || result?.timedOut || (result && result.exitCode !== 0)) {
@@ -268,6 +278,7 @@ function processEvidence(
   command: PlannedCommand,
   sandbox: ExecutionSandbox,
   result: CommandResult,
+  sanitizer: DiagnosticSanitizer,
 ): ProcessEvidence {
   return {
     revision,
@@ -277,9 +288,18 @@ function processEvidence(
     exitCode: result.exitCode,
     durationMs: safeDuration(result.durationMs),
     ...(result.timedOut ? { timedOut: true } : {}),
-    ...(result.stdout ? { stdout: result.stdout } : {}),
-    ...(result.stderr ? { stderr: result.stderr } : {}),
+    ...(result.stdout ? { stdout: sanitizer.sanitize(result.stdout) } : {}),
+    ...(result.stderr ? { stderr: sanitizer.sanitize(result.stderr) } : {}),
   };
+}
+
+function createExecutionSanitizer(env: Record<string, string>): DiagnosticSanitizer {
+  const diagnosticEnv = Object.fromEntries(Object.values(env).map((value, index) => [`DYNAMIC_SECRET_${index}`, value]));
+  return createDiagnosticSanitizer(diagnosticEnv, ACTION_RESULT_LIMITS.textBytes);
+}
+
+function abortError(): Error {
+  return new Error('Native Docker execution aborted.');
 }
 
 function failure(
@@ -329,6 +349,12 @@ function serializeEnv(env: Record<string, string>): string {
     }
     return `${key}=${value}`;
   }).join('\n');
+}
+
+function validateDockerMountSource(source: string): void {
+  if (!isAbsolute(source) || /[\0\r\n,\\]/.test(source)) {
+    throw new Error('Docker bind mount source path is unsafe for Docker mount syntax.');
+  }
 }
 
 function safeDuration(value: number): number {

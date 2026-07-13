@@ -15,6 +15,7 @@ export interface CommandSpec {
   cwd: string;
   env?: Record<string, string>;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface CommandResult {
@@ -68,6 +69,7 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
     const sanitizer = createDiagnosticSanitizer(diagnosticEnv, diagnosticMaxChars);
     const startedAt = Date.now();
     const deadline = spec.timeoutMs === undefined ? undefined : startedAt + spec.timeoutMs;
+    if (spec.signal?.aborted) throw commandAbortError();
     const child = spawnOwnedProcessTree(spec.bin, spec.args, { cwd, env: effectiveEnv });
     child.stdout.on('data', (chunk: Buffer) => stdout.append(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderr.append(chunk));
@@ -76,6 +78,7 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
     return new Promise<CommandResult>((resolveResult, rejectResult) => {
       let settled = false;
       let timedOut = false;
+      let aborted = false;
       let spawnError: Error | undefined;
       let termination: Promise<void> | undefined;
       const beginTimeout = (): Promise<void> => {
@@ -83,6 +86,19 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
         termination ??= terminateOwnedProcessTree(child, DEFAULT_TIMEOUT_GRACE_MS);
         return termination;
       };
+      const beginAbort = (): Promise<void> => {
+        aborted = true;
+        termination ??= terminateOwnedProcessTree(child, DEFAULT_TIMEOUT_GRACE_MS);
+        return termination;
+      };
+      const onAbort = (): void => {
+        void beginAbort().catch((error: unknown) => {
+          if (settled) return;
+          settled = true;
+          rejectResult(new Error(sanitizer.sanitize(`Unable to terminate ${spec.bin}: ${error instanceof Error ? error.message : String(error)}`)));
+        });
+      };
+      spec.signal?.addEventListener('abort', onAbort, { once: true });
       const timer = spec.timeoutMs === undefined
         ? undefined
         : setTimeout(() => {
@@ -103,8 +119,13 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
           else if (termination) await termination;
           else await terminateOwnedProcessTree(child, DEFAULT_TIMEOUT_GRACE_MS);
           const durationMs = Date.now() - startedAt;
+          spec.signal?.removeEventListener('abort', onAbort);
           if (settled) return;
           settled = true;
+          if (aborted) {
+            rejectResult(commandAbortError());
+            return;
+          }
           if (spawnError) {
             rejectResult(new Error(sanitizer.sanitize(`Unable to spawn ${spec.bin}: ${spawnError.message}`)));
             return;
@@ -117,6 +138,7 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
             ...(timedOut ? { timedOut: true } : {}),
           });
         })().catch((error: unknown) => {
+          spec.signal?.removeEventListener('abort', onAbort);
           if (settled) return;
           settled = true;
           rejectResult(new Error(sanitizer.sanitize(`Unable to terminate ${spec.bin}: ${error instanceof Error ? error.message : String(error)}`)));
@@ -124,6 +146,10 @@ export function createCommandRunner(options: CommandRunnerOptions): CommandRunne
       });
     });
   };
+}
+
+function commandAbortError(): Error {
+  return new Error('Command execution aborted.');
 }
 
 function mergeDiagnosticEnvironments(

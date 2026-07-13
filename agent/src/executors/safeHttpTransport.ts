@@ -233,6 +233,9 @@ function validateRequest(input: SafeHttpRequest): void {
 }
 
 function parseRequestUrl(value: string): URL {
+  if (typeof value !== 'string' || /[\s\uFEFF]/u.test(value)) {
+    throw new Error('HTTP request URL contains leading, trailing, or Unicode whitespace.');
+  }
   let url: URL;
   try {
     url = new URL(value);

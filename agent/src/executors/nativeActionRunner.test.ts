@@ -170,6 +170,88 @@ test('docker executor rejects when timed-out run cannot remove the known contain
   }
 });
 
+test('docker executor propagates caller abort only after docker run settles and container cleanup completes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-docker-abort-'));
+  await mkdir(join(root, 'checkout'));
+  const calls: CommandSpec[] = [];
+  const events: string[] = [];
+  const controller = new AbortController();
+  let runStartedResolve: (() => void) | undefined;
+  const runStarted = new Promise<void>((resolve) => { runStartedResolve = resolve; });
+  const executor = new DockerSandboxedCommandExecutor({
+    image: `registry.example/diffguard@sha256:${'c'.repeat(64)}`,
+    run: async (spec) => {
+      calls.push(spec);
+      if (spec.args[0] === 'run') {
+        events.push('run-start');
+        runStartedResolve?.();
+        return new Promise<CommandResult>((_resolve, reject) => {
+          spec.signal?.addEventListener('abort', () => {
+            events.push('run-abort');
+            queueMicrotask(() => {
+              events.push('run-settled');
+              reject(new Error('docker run aborted'));
+            });
+          }, { once: true });
+        });
+      }
+      events.push('cleanup');
+      return command(0);
+    },
+    name: () => 'diffguard-abort-container',
+  });
+  const request = {
+    sandbox: { ...sandboxFor('head'), rootDir: root, checkoutDir: join(root, 'checkout') },
+    command: { bin: 'npm', args: ['test'], cwd: '.', envKeys: [] },
+    env: {}, timeoutMs: 1_000, signal: controller.signal,
+  };
+  try {
+    const execution = executor.execute(request);
+    await runStarted;
+    controller.abort(new Error('caller aborted'));
+    await assert.rejects(execution, /aborted/i);
+    assert.deepEqual(events, ['run-start', 'run-abort', 'run-settled', 'cleanup']);
+    assert.equal(calls[0]?.signal, controller.signal);
+    assert.equal(calls.at(-1)?.args[0], 'rm');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('native runner redacts dynamic trusted env values before returning direct process evidence', async () => {
+  const secret = 'runtime-dynamic-secret-9f71';
+  const resolver: TrustedEnvResolver = { resolve: async () => ({ RUNTIME_VALUE: secret }) };
+  const fixture = nativeFixture({ head: command(0, secret, secret) }, undefined, resolver);
+  const item = nativeItem('head-only');
+  item.action = {
+    ...(item.action as Extract<TestPlanItem['action'], { kind: 'native' }>),
+    command: { ...(item.action as Extract<TestPlanItem['action'], { kind: 'native' }>).command, envKeys: ['RUNTIME_VALUE'] },
+  } as TestPlanItem['action'];
+  const result = await fixture.runner.run(item, fixture.context);
+  assert.equal(result.status, 'passed');
+  assert.doesNotMatch(JSON.stringify(result), new RegExp(secret));
+  assert.match(JSON.stringify(result), /REDACTED/);
+});
+
+test('docker executor fails closed for bind mount source paths unsafe for Docker mount syntax', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-docker-mount-'));
+  await mkdir(join(root, 'checkout'));
+  const calls: CommandSpec[] = [];
+  const executor = new DockerSandboxedCommandExecutor({
+    image: `registry.example/diffguard@sha256:${'d'.repeat(64)}`,
+    run: async (spec) => { calls.push(spec); return command(0); },
+  });
+  try {
+    await assert.rejects(executor.execute({
+      sandbox: { ...sandboxFor('head'), rootDir: root, checkoutDir: `${join(root, 'checkout')},injected` },
+      command: { bin: 'npm', args: ['test'], cwd: '.', envKeys: [] }, env: {}, timeoutMs: 1_000,
+    }), /mount|path|unsafe/i);
+    assert.equal(calls.length, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 function nativeFixture(
   results: Partial<Record<WorkspaceRevision, CommandResult>>,
   capabilityPatch: Partial<SandboxedCommandExecutor['capabilities']> = {},
@@ -216,8 +298,8 @@ function sandboxFor(revision: WorkspaceRevision): ExecutionSandbox {
   };
 }
 
-function command(exitCode: number, stderr = ''): CommandResult {
-  return { exitCode, stdout: '', stderr, durationMs: 2 };
+function command(exitCode: number, stderr = '', stdout = ''): CommandResult {
+  return { exitCode, stdout, stderr, durationMs: 2 };
 }
 
 function executionContext(): ExecutionContext {
