@@ -1,4 +1,4 @@
-import { mkdir, lstat, realpath } from 'node:fs/promises';
+import { mkdir, lstat, realpath, unlink } from 'node:fs/promises';
 import { lookup } from 'node:dns/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { chromium } from '@playwright/test';
@@ -15,6 +15,7 @@ const MAX_ROUTE_BODY_BYTES = 256 * 1024;
 const MAX_ROUTE_HEADERS = 64;
 const MAX_ROUTE_HEADER_VALUE = 4_096;
 const MAX_PATTERN = 4_096;
+const MAX_EVIDENCE_FILE_BYTES = 8 * 1024 * 1024;
 const ABSOLUTE_URL = /^[Hh][Tt][Tt][Pp][Ss]?:\/\/[^\u0000-\u0020\u007f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+$/u;
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
@@ -187,7 +188,8 @@ export class BrowserActionRunner implements ActionRunner {
       if (wantsEvidence(item, 'browser-screenshot')) {
         const screenshotPath = await safeArtifactPath(context.evidenceRoot, item.id, 'screenshot.png');
         await raceAbort(page.screenshot({ path: screenshotPath, timeout: remainingMs(scope.deadline) }), scope.signal);
-        if (await isSafeExistingFile(screenshotPath, context.evidenceRoot)) files.push({ kind: 'screenshot', path: screenshotPath });
+        if (await isBoundedEvidenceFile(screenshotPath, context.evidenceRoot)) files.push({ kind: 'screenshot', path: screenshotPath });
+        else await removeEvidenceFile(screenshotPath, context.evidenceRoot);
       }
       result = { ...baseResult(item), status: 'passed', evidence: { requests } };
     } catch (error) {
@@ -198,7 +200,8 @@ export class BrowserActionRunner implements ActionRunner {
         try {
           const screenshotPath = await safeArtifactPath(context.evidenceRoot, item.id, 'screenshot.png');
           await page.screenshot({ path: screenshotPath, timeout: remainingMs(scope.deadline) });
-          if (await isSafeExistingFile(screenshotPath, context.evidenceRoot)) files.push({ kind: 'screenshot', path: screenshotPath });
+          if (await isBoundedEvidenceFile(screenshotPath, context.evidenceRoot)) files.push({ kind: 'screenshot', path: screenshotPath });
+          else await removeEvidenceFile(screenshotPath, context.evidenceRoot);
         } catch { /* evidence failures never mask the action result */ }
       }
     } finally {
@@ -208,7 +211,8 @@ export class BrowserActionRunner implements ActionRunner {
         try {
           const tracePath = await safeArtifactPath(context.evidenceRoot, item.id, 'trace.zip');
           await browserContext.tracing.stop({ path: tracePath });
-          if (wantsEvidence(item, 'browser-trace') && await isSafeExistingFile(tracePath, context.evidenceRoot)) files.push({ kind: 'trace', path: tracePath });
+          if (wantsEvidence(item, 'browser-trace') && await isBoundedEvidenceFile(tracePath, context.evidenceRoot)) files.push({ kind: 'trace', path: tracePath });
+          else await removeEvidenceFile(tracePath, context.evidenceRoot);
         } catch { /* trace shutdown is best effort but always attempted */ }
       }
       await closeOwned();
@@ -438,7 +442,8 @@ function wantsEvidence(item: TestPlanItem, kind: string): boolean { return item.
 
 async function safeArtifactPath(root: string, id: string, file: string): Promise<string> { const rootPath = resolve(root); try { if ((await lstat(rootPath)).isSymbolicLink()) throw new Error('Evidence root is a symlink.'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } await mkdir(rootPath, { recursive: true }); const rootReal = await realpath(rootPath); const dir = resolve(rootReal, 'browser', id.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 96)); if (!isInside(rootReal, dir)) throw new Error('Evidence path escaped root.'); await mkdir(dir, { recursive: true }); const realDir = await realpath(dir); if (!isInside(rootReal, realDir)) throw new Error('Evidence directory escaped root.'); const target = resolve(realDir, file); if (!isInside(rootReal, target)) throw new Error('Evidence file escaped root.'); try { await lstat(target); throw new Error('Evidence target already exists.'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } return target; }
 function isInside(root: string, candidate: string): boolean { const rel = relative(root, candidate); return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !resolve(candidate).startsWith(`${resolve(root)}${sep}..`)); }
-async function isSafeExistingFile(file: string, root: string): Promise<boolean> { try { const realRoot = await realpath(resolve(root)); const realFile = await realpath(file); if (!isInside(realRoot, realFile)) return false; return (await lstat(realFile)).isFile(); } catch { return false; } }
+async function isBoundedEvidenceFile(file: string, root: string): Promise<boolean> { try { const realRoot = await realpath(resolve(root)); const realFile = await realpath(file); if (!isInside(realRoot, realFile)) return false; const stat = await lstat(realFile); return stat.isFile() && stat.size <= MAX_EVIDENCE_FILE_BYTES; } catch { return false; } }
+async function removeEvidenceFile(file: string, root: string): Promise<void> { try { const realRoot = await realpath(resolve(root)); const realFile = await realpath(file); if (!isInside(realRoot, realFile)) return; if (!(await lstat(realFile)).isFile()) return; await unlink(realFile); } catch { /* bounded evidence cleanup is best effort */ } }
 
 function baseResult(item: TestPlanItem): Pick<ActionResult, 'id' | 'title' | 'risk'> { return { id: item.id, title: item.title, risk: item.risk.level }; }
 function failure(item: TestPlanItem, status: ActionResult['status'], category: NonNullable<ActionResult['category']>, reason: string): ActionResult { return { ...baseResult(item), status, category, reason, evidence: {} }; }
