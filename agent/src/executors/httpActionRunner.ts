@@ -1,6 +1,6 @@
 import type { JsonValue, TestPlanItem } from '../planners/testPlan.js';
 import { stringifyCanonicalJson } from '../runtime/canonicalJson.js';
-import { normalizeActionResult, type ActionResult, type HttpEvidence } from './actionResult.js';
+import { normalizeActionResult, redactEvidenceHeaders, type ActionResult, type HttpEvidence } from './actionResult.js';
 import { evaluateJsonAssertion, parsePlainJson } from './jsonAssertions.js';
 import type { ActionRunner, ExecutionContext } from './runnerRegistry.js';
 import type { SafeHttpTransport } from './safeHttpTransport.js';
@@ -51,8 +51,8 @@ export class HttpActionRunner implements ActionRunner {
       url: action.url,
       status: response.status,
       durationMs: response.durationMs,
-      ...(action.headers ? { requestHeaders: redactHeaders(action.headers) } : {}),
-      responseHeaders: redactHeaders(response.headers),
+      ...(action.headers ? { requestHeaders: redactEvidenceHeaders(action.headers) } : {}),
+      responseHeaders: redactEvidenceHeaders(response.headers),
       ...(action.body !== undefined ? { request: action.body } : {}),
       response: parsed ?? responseText,
     };
@@ -81,13 +81,6 @@ export class HttpActionRunner implements ActionRunner {
     }
     return normalized({ ...base(item), status: 'passed', evidence }, context);
   }
-}
-
-function redactHeaders(headers: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(headers).map(([name, value]) => [
-    name.toLowerCase(),
-    /authorization|cookie|token|api[-_]?key|secret|password/i.test(name) ? '[REDACTED]' : value,
-  ]));
 }
 
 function base(item: TestPlanItem): Pick<ActionResult, 'id' | 'title' | 'risk'> {

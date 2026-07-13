@@ -150,7 +150,7 @@ export class DockerSandboxedCommandExecutor implements SandboxedCommandExecutor 
     const mount = `type=bind,src=${request.sandbox.checkoutDir},dst=/workspace,rw`;
     const workdir = relativeCwd === '.' ? '/workspace' : `/workspace/${relativeCwd}`;
     const args = [
-      'run', '--rm', '--name', name,
+      'run', '--name', name,
       '--network', 'none',
       '--read-only',
       '--cap-drop', 'ALL',
@@ -167,22 +167,49 @@ export class DockerSandboxedCommandExecutor implements SandboxedCommandExecutor 
       request.command.bin,
       ...request.command.args,
     ];
+    let result: CommandResult | undefined;
+    let executionFailure: Error | undefined;
     try {
-      return await this.options.run({
+      result = await this.options.run({
         bin: this.dockerBin,
         args,
         cwd: request.sandbox.checkoutDir,
         timeoutMs: request.timeoutMs,
       });
-    } finally {
-      await unlink(envFile).catch(() => undefined);
-      await this.options.run({
+    } catch {
+      executionFailure = new Error('Docker execution command failed.');
+    }
+
+    const cleanupFailures: Error[] = [];
+    try {
+      await unlink(envFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') cleanupFailures.push(new Error('Docker environment cleanup failed.'));
+    }
+    try {
+      const cleanup = await this.options.run({
         bin: this.dockerBin,
         args: ['rm', '--force', '--', name],
         cwd: request.sandbox.checkoutDir,
-        timeoutMs: Math.min(request.timeoutMs, 10_000),
-      }).catch(() => undefined);
+        timeoutMs: Math.max(1, Math.min(request.timeoutMs, 10_000)),
+      });
+      if (cleanup.exitCode !== 0 || cleanup.timedOut) cleanupFailures.push(new Error('Docker container cleanup failed.'));
+    } catch {
+      cleanupFailures.push(new Error('Docker container cleanup failed.'));
     }
+
+    if (cleanupFailures.length > 0) {
+      const cleanupFailure = new AggregateError(cleanupFailures, 'Docker container cleanup failed.');
+      if (executionFailure || result?.timedOut || (result && result.exitCode !== 0)) {
+        throw new AggregateError(
+          [executionFailure ?? new Error(result?.timedOut ? 'Docker execution timed out.' : 'Docker execution failed.'), cleanupFailure],
+          'Docker execution and cleanup failed.',
+        );
+      }
+      throw cleanupFailure;
+    }
+    if (executionFailure) throw executionFailure;
+    return result as CommandResult;
   }
 }
 

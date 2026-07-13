@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -37,6 +37,36 @@ test('execution sandbox checks out the exact revision and contains tracked sourc
   }
 });
 
+test('execution sandbox integrity detects generated artifact modification, addition, and symlink replacement', async () => {
+  const fixture = await gitFixture();
+  try {
+    const workspace = fakeWorkspace(fixture.root, fixture.repo, fixture.headSha);
+    await mkdir(workspace.generatedDir, { recursive: true });
+    await writeFile(join(workspace.generatedDir, 'generated.test.js'), 'original\n');
+    const sandbox = await new GitWorktreeExecutionSandboxProvider({ run: fixture.run, nonce: () => 'digest' })
+      .create(workspace, 'head', 'NATIVE-002');
+    const generated = join(sandbox.checkoutDir, '.diffguard', 'generated');
+    try {
+      await writeFile(join(generated, 'generated.test.js'), 'changed\n');
+      assert.equal((await sandbox.auditIntegrity()).clean, false);
+      await writeFile(join(generated, 'generated.test.js'), 'original\n');
+      assert.equal((await sandbox.auditIntegrity()).clean, true);
+
+      await writeFile(join(generated, 'added.js'), 'added\n');
+      assert.equal((await sandbox.auditIntegrity()).clean, false);
+      await unlink(join(generated, 'added.js'));
+      assert.equal((await sandbox.auditIntegrity()).clean, true);
+
+      await symlink('/tmp', join(generated, 'unsafe-link'));
+      assert.equal((await sandbox.auditIntegrity()).clean, false);
+    } finally {
+      await sandbox.cleanup();
+    }
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('execution sandbox fails closed for local or unverified revisions', async () => {
   const fixture = await gitFixture();
   try {
@@ -58,9 +88,9 @@ async function gitFixture(): Promise<{ root: string; repo: string; headSha: stri
   await git(run, repo, ['config', 'user.name', 'DiffGuard']);
   await writeFile(join(repo, 'version.txt'), 'base\n');
   await git(run, repo, ['add', 'version.txt']);
-  await git(run, repo, ['commit', '-m', 'base']);
+  await git(run, repo, ['-c', 'commit.gpgsign=false', 'commit', '-m', 'base']);
   await writeFile(join(repo, 'version.txt'), 'head\n');
-  await git(run, repo, ['commit', '-am', 'head']);
+  await git(run, repo, ['-c', 'commit.gpgsign=false', 'commit', '-am', 'head']);
   const headSha = (await git(run, repo, ['rev-parse', 'HEAD'])).stdout.trim();
   return { root, repo, headSha, run };
 }

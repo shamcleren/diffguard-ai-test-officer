@@ -36,7 +36,12 @@ interface IntegritySnapshot {
   staged: string;
   refs: string;
   config: string;
+  generatedTree: string;
 }
+
+const GENERATED_TREE_MAX_FILES = 1_024;
+const GENERATED_TREE_MAX_BYTES = 4 * 1024 * 1024;
+const GENERATED_TREE_MAX_FILE_BYTES = 512 * 1024;
 
 export class GitWorktreeExecutionSandboxProvider implements ExecutionSandboxProvider {
   private readonly commandTimeoutMs: number;
@@ -202,14 +207,18 @@ async function snapshotIntegrity(
   checkoutDir: string,
   timeoutMs: number,
 ): Promise<IntegritySnapshot> {
-  const [head, unstaged, staged, refs, config] = await Promise.all([
+  const [head, unstaged, staged, refs, config, generatedTree] = await Promise.all([
     checked(run, { bin: 'git', args: ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}'], cwd: checkoutDir }, timeoutMs, 'Integrity HEAD inspection failed.'),
     checked(run, { bin: 'git', args: ['diff', '--binary', '--no-ext-diff', 'HEAD', '--'], cwd: checkoutDir }, timeoutMs, 'Integrity worktree inspection failed.'),
     checked(run, { bin: 'git', args: ['diff', '--binary', '--no-ext-diff', '--cached', '--'], cwd: checkoutDir }, timeoutMs, 'Integrity index inspection failed.'),
     checked(run, { bin: 'git', args: ['for-each-ref', '--format=%(refname) %(objectname)'], cwd: repoDir }, timeoutMs, 'Integrity ref inspection failed.'),
     checked(run, { bin: 'git', args: ['config', '--local', '--list'], cwd: repoDir }, timeoutMs, 'Integrity config inspection failed.'),
+    digestGeneratedTree(checkoutDir),
   ]);
-  return { head: head.stdout.trim(), unstaged: unstaged.stdout, staged: staged.stdout, refs: refs.stdout, config: config.stdout };
+  return {
+    head: head.stdout.trim(), unstaged: unstaged.stdout, staged: staged.stdout,
+    refs: refs.stdout, config: config.stdout, generatedTree,
+  };
 }
 
 async function auditIntegrity(
@@ -224,6 +233,9 @@ async function auditIntegrity(
     if (current.head !== baseline.head) return { clean: false, reason: 'Sandbox commit or HEAD changed during execution.' };
     if (current.refs !== baseline.refs) return { clean: false, reason: 'Repository refs changed during execution.' };
     if (current.config !== baseline.config) return { clean: false, reason: 'Repository git config changed during execution.' };
+    if (current.generatedTree !== baseline.generatedTree) {
+      return { clean: false, reason: 'Generated execution artifacts changed during execution.' };
+    }
     if (current.unstaged !== baseline.unstaged || current.staged !== baseline.staged) {
       return { clean: false, reason: 'Tracked source mutation was detected in the execution sandbox.' };
     }
@@ -231,6 +243,67 @@ async function auditIntegrity(
   } catch {
     return { clean: false, reason: 'Sandbox integrity could not be verified after execution.' };
   }
+}
+
+async function digestGeneratedTree(checkoutDir: string): Promise<string> {
+  const root = join(checkoutDir, '.diffguard', 'generated');
+  let rootStat;
+  try {
+    rootStat = await lstat(root, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return crypto.createHash('sha256').update('missing').digest('hex');
+    throw new Error('Generated execution artifact integrity could not be inspected.');
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new Error('Generated execution artifact integrity could not be inspected.');
+  }
+  const records: string[] = [];
+  const state = { files: 0, bytes: 0 };
+  await collectGeneratedTree(root, '', records, state);
+  return crypto.createHash('sha256').update(records.join('\n')).digest('hex');
+}
+
+async function collectGeneratedTree(
+  directory: string,
+  relativeDirectory: string,
+  records: string[],
+  state: { files: number; bytes: number },
+): Promise<void> {
+  if (relativeDirectory) records.push(`d\0${relativeDirectory}`);
+  const entries = (await readdir(directory)).sort(compareCodeUnits);
+  if (entries.length > GENERATED_TREE_MAX_FILES) throw new Error('Generated execution artifact integrity limit exceeded.');
+  for (const name of entries) {
+    validatePortableArtifactName(name);
+    const relativePath = relativeDirectory ? `${relativeDirectory}/${name}` : name;
+    const path = join(directory, name);
+    const stat = await lstat(path, { bigint: true });
+    if (stat.isSymbolicLink()) throw new Error('Generated execution artifact integrity could not be inspected.');
+    if (stat.isDirectory()) {
+      await collectGeneratedTree(path, relativePath, records, state);
+      continue;
+    }
+    if (!stat.isFile()) throw new Error('Generated execution artifact integrity could not be inspected.');
+    state.files += 1;
+    const size = Number(stat.size);
+    state.bytes += size;
+    if (state.files > GENERATED_TREE_MAX_FILES
+      || size > GENERATED_TREE_MAX_FILE_BYTES
+      || state.bytes > GENERATED_TREE_MAX_BYTES) {
+      throw new Error('Generated execution artifact integrity limit exceeded.');
+    }
+    const digest = crypto.createHash('sha256').update(await readFile(path)).digest('hex');
+    records.push(`f\0${relativePath}\0${size}\0${digest}`);
+  }
+}
+
+function validatePortableArtifactName(name: string): void {
+  if (!name || name === '.' || name === '..' || name.length > 255 || !/^[A-Za-z0-9._-]+$/.test(name)) {
+    throw new Error('Generated execution artifact integrity could not be inspected.');
+  }
+}
+
+function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 async function checked(

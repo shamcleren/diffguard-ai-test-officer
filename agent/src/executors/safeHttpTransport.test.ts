@@ -5,8 +5,16 @@ import { UndiciSafeHttpTransport, isAllowedNetworkAddress } from './safeHttpTran
 
 test('safe HTTP transport pins approved DNS and revalidates every redirect hop', async () => {
   let redirectedAuthorization: string | undefined;
+  let redirectedApiKey: string | undefined;
+  let redirectedAuthToken: string | undefined;
+  let redirectedSession: string | undefined;
+  let redirectedTrace: string | undefined;
   const target = await listen((request, response) => {
     redirectedAuthorization = request.headers.authorization;
+    redirectedApiKey = request.headers['x-api-key'] as string | undefined;
+    redirectedAuthToken = request.headers['x-auth-token'] as string | undefined;
+    redirectedSession = request.headers['x-session-id'] as string | undefined;
+    redirectedTrace = request.headers['x-trace-id'] as string | undefined;
     response.setHeader('content-type', 'application/json');
     response.end('{"ok":true}');
   });
@@ -26,7 +34,13 @@ test('safe HTTP transport pins approved DNS and revalidates every redirect hop',
     const response = await transport.request({
       method: 'GET',
       url: `http://start.test:${redirect.port}/go`,
-      headers: { authorization: 'Bearer must-not-cross-origin' },
+      headers: {
+        authorization: 'Bearer must-not-cross-origin',
+        'x-api-key': 'must-not-cross-origin',
+        'x-auth-token': 'must-not-cross-origin',
+        'x-session-id': 'must-not-cross-origin',
+        'x-trace-id': 'safe-trace',
+      },
       allowedOrigins: [`http://start.test:${redirect.port}`, `http://target.test:${target.port}`],
       networkPolicy: { allowPrivate: true },
       timeoutMs: 2_000,
@@ -36,6 +50,10 @@ test('safe HTTP transport pins approved DNS and revalidates every redirect hop',
     assert.deepEqual(resolved, ['start.test', 'target.test']);
     assert.equal(response.redirects, 1);
     assert.equal(redirectedAuthorization, undefined);
+    assert.equal(redirectedApiKey, undefined);
+    assert.equal(redirectedAuthToken, undefined);
+    assert.equal(redirectedSession, undefined);
+    assert.equal(redirectedTrace, 'safe-trace');
   } finally {
     await transport.close();
     await close(redirect.server);
@@ -60,6 +78,49 @@ test('safe HTTP transport applies one authoritative timeout across DNS and all h
   assert(Date.now() - started < 200);
   releaseDns?.();
   await transport.close();
+});
+
+test('close aborts blocked DNS, waits for active operations, and prevents late network I/O', async () => {
+  let releaseDns: ((addresses: Array<{ address: string; family: 4 }>) => void) | undefined;
+  let hits = 0;
+  const fixture = await listen((_, response) => {
+    hits += 1;
+    response.setHeader('content-type', 'application/json');
+    response.end('{}');
+  });
+  const transport = new UndiciSafeHttpTransport({
+    resolve: () => new Promise((resolve) => { releaseDns = resolve; }),
+  });
+  const request = transport.request({
+    method: 'GET', url: `http://late.test:${fixture.port}/`, allowedOrigins: [`http://late.test:${fixture.port}`],
+    networkPolicy: { allowPrivate: true }, timeoutMs: 10_000,
+  });
+  const firstClose = transport.close();
+  const secondClose = transport.close();
+  await Promise.all([firstClose, secondClose]);
+  releaseDns?.([{ address: '127.0.0.1', family: 4 }]);
+  await assert.rejects(request);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(hits, 0);
+  await close(fixture.server);
+});
+
+test('close aborts an active fetch and settles idempotently', async () => {
+  let hitResolve: (() => void) | undefined;
+  const hit = new Promise<void>((resolve) => { hitResolve = resolve; });
+  const fixture = await listen((_, response) => {
+    hitResolve?.();
+    response.setHeader('content-type', 'application/json');
+  });
+  const transport = new UndiciSafeHttpTransport({ resolve: async () => [{ address: '127.0.0.1', family: 4 }] });
+  const request = transport.request({
+    method: 'GET', url: `http://active.test:${fixture.port}/`, allowedOrigins: [`http://active.test:${fixture.port}`],
+    networkPolicy: { allowPrivate: true }, timeoutMs: 10_000,
+  });
+  await hit;
+  await Promise.all([transport.close(), transport.close()]);
+  await assert.rejects(request);
+  await close(fixture.server);
 });
 
 test('safe HTTP transport rejects SSRF address classes, mixed DNS and userinfo before I/O', async () => {
@@ -109,6 +170,11 @@ test('safe HTTP transport enforces response content type and streaming byte cap'
     await transport.close();
     await close(fixture.server);
   }
+});
+
+test('safe HTTP transport rejects redirect limits above the hard policy maximum', () => {
+  assert.throws(() => new UndiciSafeHttpTransport({ maxRedirects: 6 }), /redirect limit/i);
+  assert.doesNotThrow(() => new UndiciSafeHttpTransport({ maxRedirects: 5 }));
 });
 
 async function listen(handler: (request: IncomingMessage, response: ServerResponse) => void): Promise<{ server: Server; port: number }> {

@@ -2,6 +2,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import type { LookupFunction } from 'node:net';
 import ipaddr from 'ipaddr.js';
 import { Agent, request as undiciRequest, type Dispatcher } from 'undici';
+import { isSensitiveHeaderName } from './actionResult.js';
 
 const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
 const DEFAULT_MAX_REDIRECTS = 5;
@@ -54,7 +55,10 @@ export class UndiciSafeHttpTransport implements SafeHttpTransport {
   private readonly maxResponseBytes: number;
   private readonly maxRedirects: number;
   private readonly agents = new Set<Agent>();
+  private readonly activeControllers = new Set<AbortController>();
+  private readonly activeOperations = new Set<Promise<void>>();
   private closed = false;
+  private closePromise?: Promise<void>;
 
   constructor(options: UndiciSafeHttpTransportOptions = {}) {
     this.resolveHost = options.resolve ?? resolveAll;
@@ -63,20 +67,29 @@ export class UndiciSafeHttpTransport implements SafeHttpTransport {
     if (!Number.isSafeInteger(this.maxResponseBytes) || this.maxResponseBytes <= 0) {
       throw new Error('HTTP response byte limit must be a positive safe integer.');
     }
-    if (!Number.isSafeInteger(this.maxRedirects) || this.maxRedirects < 0 || this.maxRedirects > 20) {
-      throw new Error('HTTP redirect limit must be a safe integer from 0 to 20.');
+    if (!Number.isSafeInteger(this.maxRedirects) || this.maxRedirects < 0 || this.maxRedirects > 5) {
+      throw new Error('HTTP redirect limit must be a safe integer from 0 to 5.');
     }
   }
 
   async request(input: SafeHttpRequest): Promise<SafeHttpResponse> {
     if (this.closed) throw new Error('HTTP transport is closed.');
     validateRequest(input);
-    const abort = createAbortScope(input.timeoutMs, input.signal);
+    const internalController = new AbortController();
+    this.activeControllers.add(internalController);
+    const abort = createAbortScope(input.timeoutMs, [input.signal, internalController.signal]);
     const operation = this.requestWithSignal(input, abort.signal);
+    let tracked: Promise<void>;
+    tracked = operation.then(() => undefined, () => undefined).finally(() => {
+      this.activeControllers.delete(internalController);
+      this.activeOperations.delete(tracked);
+    });
+    this.activeOperations.add(tracked);
     try {
       return await settleWithAbort(operation, abort.signal);
     } finally {
       abort.dispose();
+      await tracked;
     }
   }
 
@@ -91,14 +104,16 @@ export class UndiciSafeHttpTransport implements SafeHttpTransport {
     let redirects = 0;
 
     while (true) {
+      this.assertActive(signal);
       assertAllowedOrigin(currentUrl, allowedOrigins);
-      const addresses = await this.resolveHost(currentUrl.hostname);
-      throwIfAborted(signal);
+      const addresses = await settleWithAbort(this.resolveHost(currentUrl.hostname), signal);
+      this.assertActive(signal);
       if (addresses.length === 0) throw new Error('HTTP hostname did not resolve to an address.');
       if (addresses.some((entry) => !isAllowedNetworkAddress(entry.address, input.networkPolicy))) {
         throw new Error('HTTP destination is denied by network policy.');
       }
       const pinned = addresses[0] as ResolvedAddress;
+      this.assertActive(signal);
       const agent = createPinnedAgent(pinned);
       this.agents.add(agent);
       try {
@@ -112,10 +127,12 @@ export class UndiciSafeHttpTransport implements SafeHttpTransport {
           headersTimeout: remainingMs,
           bodyTimeout: remainingMs,
         });
+        this.assertActive(signal);
         const responseHeaders = normalizeResponseHeaders(response.headers);
         if (isRedirect(response.statusCode)) {
           const location = responseHeaders.location;
           await response.body.dump({ limit: this.maxResponseBytes });
+          this.assertActive(signal);
           if (!location) throw new Error('HTTP redirect response is missing a Location header.');
           if (redirects >= this.maxRedirects) throw new Error('HTTP redirect limit exceeded.');
           const nextUrl = parseRequestUrl(new URL(location, currentUrl).toString());
@@ -132,6 +149,7 @@ export class UndiciSafeHttpTransport implements SafeHttpTransport {
         }
         assertJsonContentType(responseHeaders['content-type'], response.statusCode, method);
         const responseBody = await readBoundedBody(response.body, this.maxResponseBytes);
+        this.assertActive(signal);
         return {
           status: response.statusCode,
           headers: responseHeaders,
@@ -147,14 +165,27 @@ export class UndiciSafeHttpTransport implements SafeHttpTransport {
     }
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
-    const agents = [...this.agents];
-    this.agents.clear();
-    await Promise.all(agents.map(async (agent) => {
-      await agent.destroy().catch(() => undefined);
-    }));
+    const controllers = [...this.activeControllers];
+    const operations = [...this.activeOperations];
+    this.closePromise = (async () => {
+      for (const controller of controllers) controller.abort(new Error('HTTP transport was closed.'));
+      await Promise.all([...this.agents].map(async (agent) => {
+        await agent.destroy().catch(() => undefined);
+      }));
+      await Promise.all(operations);
+      await Promise.all([...this.agents].map(async (agent) => {
+        await agent.destroy().catch(() => undefined);
+      }));
+    })();
+    return this.closePromise;
+  }
+
+  private assertActive(signal: AbortSignal): void {
+    if (this.closed) throw new Error('HTTP transport is closed.');
+    throwIfAborted(signal);
   }
 }
 
@@ -238,7 +269,7 @@ function stripEntityHeaders(headers: Record<string, string>): Record<string, str
 }
 
 function stripCrossOriginHeaders(headers: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(headers).filter(([name]) => !/^(?:authorization|proxy-authorization|cookie)$/i.test(name)));
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !isSensitiveHeaderName(name)));
 }
 
 function isRedirect(status: number): boolean {
@@ -267,17 +298,25 @@ async function readBoundedBody(body: Dispatcher.ResponseData['body'], maximum: n
   return Buffer.concat(chunks, total);
 }
 
-function createAbortScope(timeoutMs: number, external: AbortSignal | undefined): { signal: AbortSignal; dispose(): void } {
+function createAbortScope(
+  timeoutMs: number,
+  externalSignals: readonly (AbortSignal | undefined)[],
+): { signal: AbortSignal; dispose(): void } {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(new Error('HTTP request timed out.')), timeoutMs);
-  const onAbort = () => controller.abort(external?.reason);
-  if (external?.aborted) controller.abort(external.reason);
-  else external?.addEventListener('abort', onAbort, { once: true });
+  const listeners = new Map<AbortSignal, () => void>();
+  for (const external of externalSignals) {
+    if (!external) continue;
+    const onAbort = () => controller.abort(external.reason);
+    listeners.set(external, onAbort);
+    if (external.aborted) controller.abort(external.reason);
+    else external.addEventListener('abort', onAbort, { once: true });
+  }
   return {
     signal: controller.signal,
     dispose: () => {
       clearTimeout(timeout);
-      external?.removeEventListener('abort', onAbort);
+      for (const [external, listener] of listeners) external.removeEventListener('abort', listener);
     },
   };
 }

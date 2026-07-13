@@ -139,6 +139,31 @@ test('docker executor uses a pinned image and hardened container arguments', asy
   }
 });
 
+test('docker executor rejects when timed-out run cannot remove the known container', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diffguard-docker-cleanup-'));
+  await mkdir(join(root, 'checkout'));
+  const calls: CommandSpec[] = [];
+  const executor = new DockerSandboxedCommandExecutor({
+    image: `registry.example/diffguard@sha256:${'b'.repeat(64)}`,
+    run: async (spec) => {
+      calls.push(spec);
+      if (spec.args[0] === 'run') return { ...command(-1), timedOut: true };
+      return command(1, 'cleanup failed secret');
+    },
+    name: () => 'diffguard-known-container',
+  });
+  try {
+    await assert.rejects(executor.execute({
+      sandbox: { ...sandboxFor('head'), rootDir: root, checkoutDir: join(root, 'checkout') },
+      command: { bin: 'npm', args: ['test'], cwd: '.', envKeys: [] }, env: {}, timeoutMs: 100,
+    }), /cleanup/i);
+    const cleanup = calls.find((call) => call.args[0] === 'rm');
+    assert(cleanup?.args.includes('diffguard-known-container'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 function nativeFixture(
   results: Partial<Record<WorkspaceRevision, CommandResult>>,
   capabilityPatch: Partial<SandboxedCommandExecutor['capabilities']> = {},
