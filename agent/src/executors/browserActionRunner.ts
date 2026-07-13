@@ -1,5 +1,6 @@
 import { mkdir, lstat, realpath, unlink } from 'node:fs/promises';
 import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { chromium } from '@playwright/test';
 import type { JsonValue, TestPlanItem } from '../planners/testPlan.js';
@@ -23,7 +24,7 @@ const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 /** Deliberately small structural seam. Tests can supply a fake without launching Chromium. */
 export interface BrowserProvider {
-  launch(options: { headless: true }): Promise<BrowserLike>;
+  launch(options: { headless: true; hostResolverRules?: string; pinnedAddress?: string }): Promise<BrowserLike>;
 }
 
 export interface BrowserLike {
@@ -100,7 +101,10 @@ export interface BrowserActionRunnerOptions {
 }
 
 const defaultProvider: BrowserProvider = {
-  launch: ({ headless }) => chromium.launch({ headless }),
+  launch: ({ headless, hostResolverRules }) => chromium.launch({
+    headless,
+    ...(hostResolverRules ? { args: ['--host-resolver-rules', hostResolverRules] } : {}),
+  }),
 };
 
 export class BrowserActionRunner implements ActionRunner {
@@ -159,6 +163,8 @@ export class BrowserActionRunner implements ActionRunner {
     let videoDir: string | undefined;
     let video: VideoLike | undefined;
     let service: Awaited<ReturnType<BrowserService['start']>> | undefined;
+    let pinnedAddress: string | undefined;
+    let hostResolverRules: string | undefined;
     let cleanupPromise: Promise<void> | undefined;
     const closeOwned = async (): Promise<void> => {
       if (cleanupPromise) return cleanupPromise;
@@ -182,7 +188,8 @@ export class BrowserActionRunner implements ActionRunner {
 
     try {
       throwIfAborted(scope.signal);
-      await this.assertResolvedHost(base.hostname, context.networkPolicy.allowPrivate, scope.signal, this.resolveHost);
+      pinnedAddress = await this.assertResolvedHost(base.hostname, context.networkPolicy.allowPrivate, scope.signal, this.resolveHost);
+      hostResolverRules = pinnedAddress === undefined ? undefined : createHostResolverRules(base.hostname, pinnedAddress);
       assertBrowserProvider(provider);
       if (action.start) {
         if (!context.browserService) throw new BrowserEnvironmentError();
@@ -193,11 +200,11 @@ export class BrowserActionRunner implements ActionRunner {
       }
       const videoPath = await safeArtifactPath(context.evidenceRoot, item.id, 'video-placeholder.webm');
       videoDir = dirname(videoPath);
-      browser = await raceAbortOwned(provider.launch({ headless: true }), scope.signal, (value) => value.close());
+      browser = await raceAbortOwned(provider.launch({ headless: true, ...(hostResolverRules ? { hostResolverRules } : {}), ...(pinnedAddress ? { pinnedAddress } : {}) }), scope.signal, (value) => value.close());
       assertBrowser(browser);
       browserContext = await raceAbortOwned(browser.newContext({ baseURL: action.baseUrl, serviceWorkers: 'block', recordVideo: { dir: videoDir } }), scope.signal, (value) => value.close());
       assertBrowserContext(browserContext);
-      await raceAbort(this.installRoutes(browserContext, action.routeMocks, base, allowedOrigins, context.networkPolicy.allowPrivate, scope.signal, this.resolveHost), scope.signal);
+      await raceAbort(this.installRoutes(browserContext, action.routeMocks, base, allowedOrigins, context.networkPolicy.allowPrivate, scope.signal, this.resolveHost, pinnedAddress), scope.signal);
       if (!browserContext.tracing) throw new Error('Browser tracing is unavailable.');
       traceStarted = true;
       await raceAbort(browserContext.tracing.start({ screenshots: true, snapshots: true }), scope.signal);
@@ -224,7 +231,7 @@ export class BrowserActionRunner implements ActionRunner {
         page.on('pageerror', onPageError);
         requestListeners.push({ event: 'console', listener: onConsole as PageEventListener }, { event: 'pageerror', listener: onPageError as PageEventListener });
       }
-      await this.executeSteps(action.steps, page, base, allowedOrigins, requests, scope, context.networkPolicy.allowPrivate, this.resolveHost);
+      await this.executeSteps(action.steps, page, base, allowedOrigins, requests, scope, context.networkPolicy.allowPrivate, this.resolveHost, pinnedAddress);
       if (wantsEvidence(item, 'browser-screenshot')) {
         const screenshotPath = await safeArtifactPath(context.evidenceRoot, item.id, 'screenshot.png');
         await raceAbort(page.screenshot({ path: screenshotPath, timeout: remainingMs(scope.deadline) }), scope.signal);
@@ -276,15 +283,20 @@ export class BrowserActionRunner implements ActionRunner {
     return normalized(result, context);
   }
 
-  private async assertResolvedHost(hostname: string, allowPrivate: boolean, signal: AbortSignal, resolver: (hostname: string) => Promise<readonly { address: string }[]>): Promise<void> {
+  private async assertResolvedHost(hostname: string, allowPrivate: boolean, signal: AbortSignal, resolver: (hostname: string) => Promise<readonly { address: string }[]>, pinnedAddress?: string): Promise<string | undefined> {
     if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
       if (!allowPrivate) throw new BrowserEnvironmentError();
-      return;
+      return undefined;
     }
     const addresses = await raceAbort(resolver(stripIpv6Brackets(hostname)), signal);
     if (addresses.length === 0 || addresses.some((entry) => !isAllowedNetworkAddress(entry.address, { allowPrivate }))) {
       throw new BrowserEnvironmentError();
     }
+    const firstAddress = addresses[0];
+    if (!firstAddress) throw new BrowserEnvironmentError();
+    const selected = pinnedAddress === undefined ? firstAddress.address : pinnedAddress;
+    if (pinnedAddress !== undefined && !addresses.some((entry) => normalizeAddress(entry.address) === normalizeAddress(pinnedAddress))) throw new BrowserEnvironmentError();
+    return selected;
   }
 
   private async installRoutes(
@@ -295,6 +307,7 @@ export class BrowserActionRunner implements ActionRunner {
     allowPrivate: boolean,
     signal: AbortSignal,
     resolver: (hostname: string) => Promise<readonly { address: string }[]>,
+    pinnedAddress?: string,
   ): Promise<void> {
     const mocks = routeMocks.map((mock) => ({ ...mock, pattern: parsePattern(mock.urlPattern, base, allowedOrigins) }));
     for (const mock of mocks) {
@@ -310,7 +323,7 @@ export class BrowserActionRunner implements ActionRunner {
           await route.abort('blockedbyclient');
           return;
         }
-        await this.assertResolvedHost(requestUrl.hostname, allowPrivate, signal, resolver);
+        await this.assertResolvedHost(requestUrl.hostname, allowPrivate, signal, resolver, pinnedAddress);
         const mock = mocks.find((candidate) => (candidate.method === undefined || candidate.method === request.method().toUpperCase()) && matchesPattern(candidate.pattern, requestUrl));
         if (!mock) { await route.continue(); return; }
         const body = mock.body === undefined ? undefined : stringifyCanonicalJson(mock.body);
@@ -331,6 +344,7 @@ export class BrowserActionRunner implements ActionRunner {
     scope: DeadlineScope,
     allowPrivate: boolean,
     resolver: (hostname: string) => Promise<readonly { address: string }[]>,
+    pinnedAddress?: string,
   ): Promise<void> {
     for (const step of steps) {
       throwIfAborted(scope.signal);
@@ -338,7 +352,7 @@ export class BrowserActionRunner implements ActionRunner {
       if (step.op === 'goto') {
         const target = resolveRelativePath(step.path, base);
         if (!allowedOrigins.has(target.origin) || !isHostAllowed(target.hostname, allowPrivate)) throw new BrowserEnvironmentError();
-        await this.assertResolvedHost(target.hostname, allowPrivate, scope.signal, resolver);
+        await this.assertResolvedHost(target.hostname, allowPrivate, scope.signal, resolver, pinnedAddress);
         await raceAbort(page.goto(target.toString(), { timeout, waitUntil: 'domcontentloaded' }), scope.signal);
         continue;
       }
@@ -359,7 +373,7 @@ export class BrowserActionRunner implements ActionRunner {
       }
       if (step.op === 'assertRequestJson') {
         const pattern = parsePattern(step.urlPattern, base, allowedOrigins);
-        await this.assertRequestJson(page, pattern, step.path, step.equals, requests, scope, base, allowPrivate, resolver);
+        await this.assertRequestJson(page, pattern, step.path, step.equals, requests, scope, base, allowPrivate, resolver, pinnedAddress);
       }
     }
   }
@@ -373,12 +387,12 @@ export class BrowserActionRunner implements ActionRunner {
     return page.locator(locator.by === 'css' ? locator.value : `${locator.by}:${locator.value}`);
   }
 
-  private async assertRequestJson(page: PageLike, pattern: Pattern, path: string, equals: JsonValue, requests: RequestEvidence[], scope: DeadlineScope, base: URL, allowPrivate: boolean, resolver: (hostname: string) => Promise<readonly { address: string }[]>): Promise<void> {
+  private async assertRequestJson(page: PageLike, pattern: Pattern, path: string, equals: JsonValue, requests: RequestEvidence[], scope: DeadlineScope, base: URL, allowPrivate: boolean, resolver: (hostname: string) => Promise<readonly { address: string }[]>, pinnedAddress?: string): Promise<void> {
     const assertion = { kind: 'jsonEquals' as const, path, equals };
     const check = async (request: RequestLike): Promise<boolean> => {
       const url = parseRequestUrl(request.url());
       if (url.origin !== base.origin || !isHostAllowed(url.hostname, allowPrivate) || !matchesPattern(pattern, url)) return false;
-      await this.assertResolvedHost(url.hostname, allowPrivate, scope.signal, resolver);
+      await this.assertResolvedHost(url.hostname, allowPrivate, scope.signal, resolver, pinnedAddress);
       const raw = request.postData?.() ?? null;
       if (raw === null || Buffer.byteLength(raw, 'utf8') > MAX_REQUEST_BODY_BYTES) return false;
       try {
@@ -499,6 +513,17 @@ function escapeRegex(value: string): string { return value.replace(/[\\^$+?.()|[
 function validateHeaders(headers: Record<string, string> | undefined): void { if (!headers) return; if (Object.keys(headers).length > MAX_ROUTE_HEADERS) throw new BrowserEnvironmentError(); for (const [name, value] of Object.entries(headers)) if (!HEADER_NAME.test(name) || value.length > MAX_ROUTE_HEADER_VALUE || /[\u0000\r\n]/.test(value)) throw new BrowserEnvironmentError(); }
 function assertNetworkAddress(hostname: string, allowPrivate: boolean): void { if (!isHostAllowed(hostname, allowPrivate)) throw new BrowserEnvironmentError(); }
 function stripIpv6Brackets(hostname: string): string { return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname; }
+function normalizeAddress(address: string): string { return stripIpv6Brackets(address).toLowerCase(); }
+function createHostResolverRules(hostname: string, address: string): string | undefined {
+  const host = stripIpv6Brackets(hostname).toLowerCase();
+  if (isIP(host) !== 0) return undefined;
+  const labels = host.split('.');
+  if (host.length === 0 || host.length > 253 || labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label))) throw new BrowserEnvironmentError();
+  const target = normalizeAddress(address);
+  const family = isIP(target);
+  if (family !== 4 && family !== 6) throw new BrowserEnvironmentError();
+  return `MAP ${host} ${family === 6 ? `[${target}]` : target}`;
+}
 function isHostAllowed(hostname: string, allowPrivate: boolean): boolean { if (hostname === 'localhost' || hostname.endsWith('.localhost')) return allowPrivate; const address = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname; if (!address.includes(':') && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(address)) return true; return isAllowedNetworkAddress(address, { allowPrivate }); }
 function requestEvidence(request: RequestLike, base: URL, allowPrivate: boolean): RequestEvidence | undefined { try { const url = parseRequestUrl(request.url()); if (url.origin !== base.origin || !isHostAllowed(url.hostname, allowPrivate)) return undefined; const raw = request.postData?.() ?? undefined; const body = raw !== undefined && Buffer.byteLength(raw, 'utf8') <= MAX_REQUEST_BODY_BYTES ? safeJsonOrText(raw) : '[REDACTED]'; return { method: request.method().toUpperCase(), url: `${url.origin}${url.pathname}`, path: url.pathname, ...(body !== undefined ? { body } : {}) }; } catch { return undefined; } }
 function isConsoleLike(value: RequestLike | ConsoleLike | PageErrorLike): value is ConsoleLike { return typeof (value as ConsoleLike).type === 'function' && typeof (value as ConsoleLike).text === 'function'; }

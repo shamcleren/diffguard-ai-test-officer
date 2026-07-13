@@ -104,7 +104,8 @@ test('browser runner abort closes page, context, and browser and does not write 
     timeoutMs: 5_000,
     steps: [{ op: 'goto', path: '/' }],
   }), context(root, controller.signal));
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  for (let attempt = 0; attempt < 1_000 && !fake.page.created; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+  assert.equal(fake.page.created, true);
   controller.abort();
   const result = await running;
   assert.equal(result.status, 'not_run');
@@ -112,6 +113,38 @@ test('browser runner abort closes page, context, and browser and does not write 
   assert.equal(fake.page.closed, true);
   assert.equal(fake.context.closed, true);
   assert.equal(fake.browser.closed, true);
+});
+
+test('browser runner pins the first allowed IPv4 address in Chromium launch options', async () => {
+  const fake = new FakeBrowser();
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({}), context(root));
+  assert.equal(result.status, 'passed');
+  assert.equal(fake.launchOptions?.pinnedAddress, '93.184.216.34');
+  assert.equal(fake.launchOptions?.hostResolverRules, 'MAP example.test 93.184.216.34');
+});
+
+test('browser runner formats an IPv6 pinned address safely for Chromium rules', async () => {
+  const fake = new FakeBrowser();
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '2001:4860:4860::8888' }] }).run(browserItem({}), context(root));
+  assert.equal(result.status, 'passed');
+  assert.equal(fake.launchOptions?.pinnedAddress, '2001:4860:4860::8888');
+  assert.equal(fake.launchOptions?.hostResolverRules, 'MAP example.test [2001:4860:4860::8888]');
+});
+
+test('browser runner fails closed when a later DNS answer loses the pinned address', async () => {
+  const fake = new FakeBrowser();
+  let calls = 0;
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: calls++ === 0 ? '93.184.216.34' : '93.184.216.35' }] }).run(browserItem({}), context(root));
+  assert.equal(result.status, 'not_run');
+  assert.equal(result.category, 'environment');
+  assert.equal(fake.launchOptions?.pinnedAddress, '93.184.216.34');
+  assert.deepEqual(fake.page.calls.map((call) => call[0]), []);
 });
 
 test('browser runner fails closed for start commands without a bounded service lifecycle seam', async () => {
@@ -254,8 +287,9 @@ class FakeBrowser {
   readonly page = new FakePage(this.lifecycle);
   readonly context = new FakeContext(this.page, this.lifecycle);
   videoPath?: string;
+  launchOptions?: { headless: true; hostResolverRules?: string; pinnedAddress?: string };
   readonly browser = { closed: false, newContext: async (options: { baseURL: string; serviceWorkers: 'block'; recordVideo?: { dir: string } }) => { if (options.recordVideo) this.context.enableVideo(options.recordVideo.dir, (path) => { this.videoPath = path; }); return this.context; }, close: async () => { this.lifecycle.push('browser'); this.browser.closed = true; } };
-  readonly provider: BrowserProvider = { launch: async () => this.browser };
+  readonly provider: BrowserProvider = { launch: async (options) => { this.launchOptions = options; return this.browser; } };
 
   constructor(options: { blockGoto?: boolean; video?: boolean; hangTrace?: boolean; hangVideo?: boolean } = {}) {
     this.page.blockGoto = options.blockGoto ?? false;
@@ -286,7 +320,7 @@ class FakeContext {
   private videoPath?: string;
   constructor(readonly page: FakePage, private readonly lifecycle: string[] = []) {}
   enableVideo(dir: string, setPath: (path: string) => void): void { this.videoPath = join(dir, 'fake-video.webm'); this.page.videoHandle = { path: async () => { if (this.hangVideo) await new Promise<void>(() => undefined); await writeFile(this.videoPath as string, 'video'); setPath(this.videoPath as string); return this.videoPath as string; } }; }
-  async newPage(): Promise<FakePage> { return this.page; }
+  async newPage(): Promise<FakePage> { this.page.created = true; return this.page; }
   async route(pattern: string, handler: (route: RouteLike) => Promise<void>): Promise<void> {
     this.routes.push(pattern);
     void handler;
@@ -297,6 +331,7 @@ class FakeContext {
 class FakePage {
   blockGoto = false;
   closed = false;
+  created = false;
   calls: Array<[string, ...unknown[]]> = [];
   videoHandle?: { path(): Promise<string> };
   emitConsole = false;
