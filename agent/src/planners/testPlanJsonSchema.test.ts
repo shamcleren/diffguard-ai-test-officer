@@ -168,6 +168,54 @@ test('accepted TestPlan strings preserve their exact input instead of being sile
   assert.equal(lastStep.urlPattern, 'https://example.test/api/query/');
 });
 
+test('absolute URL contracts accept uppercase HTTP schemes and reject every raw whitespace or control character', () => {
+  const uppercase = 'HTTPS://example.test/query';
+  const validActions = [
+    validActionPlan({
+      kind: 'http', method: 'GET', url: uppercase,
+      assertions: [{ kind: 'status', equals: 200 }],
+    }),
+    validActionPlan({
+      kind: 'browser', baseUrl: uppercase,
+      routeMocks: [{ urlPattern: '/api/**', status: 200 }],
+      steps: [{ op: 'goto', path: '/' }],
+    }),
+    validActionPlan({
+      kind: 'mock', journalUrl: uppercase,
+      request: { method: 'POST', path: '/events' }, assertions: { count: { min: 1 } },
+    }),
+  ];
+  for (const [index, candidate] of validActions.entries()) assertParity(candidate, true, `uppercase-url-${index}`);
+
+  const invalidUrls = [
+    'https://exa\nmple.test/query',
+    'https://exa\tmple.test/query',
+    'https://exa mple.test/query',
+    'https://exa\u00a0mple.test/query',
+    'https://exa\u0001mple.test/query',
+    'https://exa\u007fmple.test/query',
+  ];
+  for (const [urlIndex, url] of invalidUrls.entries()) {
+    const invalidActions = [
+      validActionPlan({
+        kind: 'http', method: 'GET', url,
+        assertions: [{ kind: 'status', equals: 200 }],
+      }),
+      validActionPlan({
+        kind: 'browser', baseUrl: url, routeMocks: [{ urlPattern: '/api/**', status: 200 }],
+        steps: [{ op: 'goto', path: '/' }],
+      }),
+      validActionPlan({
+        kind: 'mock', journalUrl: url,
+        request: { method: 'POST', path: '/events' }, assertions: { count: { min: 1 } },
+      }),
+    ];
+    for (const [actionIndex, candidate] of invalidActions.entries()) {
+      assertParity(candidate, false, `raw-url-${urlIndex}-${actionIndex}`);
+    }
+  }
+});
+
 test('Draft 2020 schema and TestPlan Zod schema both reject malformed HTTP header names', () => {
   const candidate = mutate(validPlan(), (plan) => {
     plan.items[0]!.action.routeMocks.push({

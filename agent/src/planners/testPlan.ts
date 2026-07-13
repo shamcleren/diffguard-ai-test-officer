@@ -20,14 +20,23 @@ export const TEST_PLAN_LIMITS = Object.freeze({
   untrustedArrayLength: 512,
 });
 
+// Unicode White_Space code points (plus BOM) and every ASCII control/DEL are
+// enumerated so Zod and the portable JSON Schema pattern share exact raw-text semantics.
+export const ABSOLUTE_HTTP_URL_RAW_PATTERN = [
+  '^[Hh][Tt][Tt][Pp][Ss]?://[^',
+  '\\u0000-\\u0020\\u007F\\u0085\\u00A0\\u1680\\u2000-\\u200A',
+  '\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF]+$',
+].join('');
+const absoluteHttpUrlRawPattern = new RegExp(ABSOLUTE_HTTP_URL_RAW_PATTERN);
+
 const nonEmptyText = (maximum: number) => z.string().min(1).max(maximum).superRefine((value, context) => {
   if (value !== value.trim()) {
     context.addIssue({ code: z.ZodIssueCode.custom, message: 'String must not contain leading or trailing whitespace.' });
   }
 });
 const absoluteHttpUrl = (maximum: number) => z.string().min(1).max(maximum).superRefine((value, context) => {
-  if (value !== value.trim()) {
-    context.addIssue({ code: z.ZodIssueCode.custom, message: 'URL must not contain leading or trailing whitespace.' });
+  if (!absoluteHttpUrlRawPattern.test(value)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: 'URL must be raw HTTP(S) text without whitespace or control characters.' });
     return;
   }
   try {
