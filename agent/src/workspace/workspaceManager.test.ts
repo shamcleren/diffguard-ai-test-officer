@@ -688,7 +688,8 @@ test('local preparation rejects a generated root redirected outside the reposito
 });
 
 async function git(run: CommandRunner, cwd: string, args: string[]) {
-  const result = await run({ bin: 'git', args, cwd, timeoutMs: 5_000 });
+  const deterministicArgs = args[0] === 'commit' ? ['-c', 'commit.gpgsign=false', ...args] : args;
+  const result = await run({ bin: 'git', args: deterministicArgs, cwd, timeoutMs: 5_000 });
   assert.equal(result.exitCode, 0, result.stderr);
   return result;
 }

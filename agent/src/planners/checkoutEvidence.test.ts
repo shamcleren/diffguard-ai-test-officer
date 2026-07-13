@@ -10,6 +10,7 @@ import {
 } from './checkoutEvidence.js';
 
 const HEAD = '7fa9be41159280bbd2d63b3a93dc4d2bbd031df4';
+const HEAD_SHA256 = 'a'.repeat(64);
 
 test('collects sorted branded evidence only from the exact workspace revision', async (t) => {
   const root = await temporaryDirectory(t);
@@ -27,6 +28,30 @@ test('collects sorted branded evidence only from the exact workspace revision', 
     revision: HEAD,
     relevantFileClips: evidence.relevantFileClips,
   }), false, 'a caller-created lookalike cannot acquire the module-private brand');
+});
+
+test('accepts full SHA-1 and SHA-256 object IDs but rejects cross-length mismatches and invalid lengths', async (t) => {
+  const root = await temporaryDirectory(t);
+  await write(root, 'safe.ts', 'safe');
+
+  for (const oid of [HEAD, HEAD_SHA256]) {
+    const evidence = await collectCheckoutEvidenceFromWorkspace(workspace(root, oid), oid, ['safe.ts']);
+    assert.equal(evidence.revision, oid);
+  }
+  await assert.rejects(
+    collectCheckoutEvidenceFromWorkspace(workspace(root, HEAD_SHA256), HEAD, ['safe.ts']),
+    /revision does not match/,
+  );
+  await assert.rejects(
+    collectCheckoutEvidenceFromWorkspace(workspace(root, HEAD), HEAD_SHA256, ['safe.ts']),
+    /revision does not match/,
+  );
+  for (const invalid of ['a'.repeat(39), 'a'.repeat(41), 'a'.repeat(63), 'a'.repeat(65), `${'a'.repeat(39)}g`]) {
+    await assert.rejects(
+      collectCheckoutEvidenceFromWorkspace(workspace(root, invalid), invalid, ['safe.ts']),
+      /revision does not match/,
+    );
+  }
 });
 
 test('rejects revision mismatch, portable-path escapes, duplicates, and excessive path counts', async (t) => {

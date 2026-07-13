@@ -82,6 +82,7 @@ interface RemoteCleanupRequest {
 
 const OWNER_MARKER = '.diffguard-owner';
 const DEFAULT_GIT_TIMEOUT_MS = 2 * 60_000;
+export const FULL_GIT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 export class WorkspacePreparationError extends Error {
   readonly category = 'environment';
@@ -409,7 +410,7 @@ function validateRemoteSource(
     throw new WorkspacePreparationError('clone', 'GitLab merge request number must be a positive integer.');
   }
   for (const [name, sha] of [['base', source.baseSha], ['head', source.headSha]] as const) {
-    if (sha && !trustedTestPolicy?.allowSyntheticMetadata && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(sha)) {
+    if (sha && !trustedTestPolicy?.allowSyntheticMetadata && !FULL_GIT_OID.test(sha)) {
       throw new WorkspacePreparationError('clone', `${name} SHA must be a full 40 or 64 character hexadecimal object ID.`);
     }
   }

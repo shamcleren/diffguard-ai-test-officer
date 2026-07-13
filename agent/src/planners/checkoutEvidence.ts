@@ -1,7 +1,7 @@
 import { realpath } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import { readBoundedRegularFile } from '../fs/safeFileReader.js';
-import type { WorkspaceHandle } from '../workspace/workspaceManager.js';
+import { FULL_GIT_OID, type WorkspaceHandle } from '../workspace/workspaceManager.js';
 
 export const CHECKOUT_EVIDENCE_LIMITS = Object.freeze({
   files: 12,
@@ -44,7 +44,7 @@ export async function collectCheckoutEvidenceFromWorkspace(
     throw new CheckoutEvidenceError('Trusted checkout workspace is unavailable.');
   }
   const actualHead = workspace.revisions.head;
-  if (!expectedHeadSha || !actualHead || !/^[0-9a-f]{40}$/i.test(expectedHeadSha)
+  if (!expectedHeadSha || !actualHead || !FULL_GIT_OID.test(expectedHeadSha) || !FULL_GIT_OID.test(actualHead)
     || actualHead !== expectedHeadSha) {
     throw new CheckoutEvidenceError('Trusted checkout revision does not match the collected change context.');
   }

@@ -26,6 +26,7 @@ const CHANGED_PATHS = [
 
 export const PR_1684_WEB_BASE_URL = 'http://127.0.0.1:3000';
 export const PR_1684_QUERY_ENDPOINT = '/api/proxy/bkaidev/resource/knowledgebase/v1/knowledgebase/query/';
+export const PR_1684_QUERY_URL = `${PR_1684_WEB_BASE_URL}${PR_1684_QUERY_ENDPOINT}`;
 
 export const PR_1684_CONTEXT: CollectedContext = {
   diffText: [
@@ -319,7 +320,7 @@ export const PR_1684_ANALYSIS: ChangeAnalysis = {
 };
 
 const querySuccessMock = (): Extract<TestPlanItem['action'], { kind: 'browser' }>['routeMocks'][number] => ({
-  urlPattern: PR_1684_QUERY_ENDPOINT,
+  urlPattern: PR_1684_QUERY_URL,
   method: 'POST',
   status: 200,
   body: { result: true, code: 0, message: 'ok', data: { documents: [] } },
@@ -377,19 +378,19 @@ export const PR_1684_RUNTIME_PLAN: TestPlan = {
       [
         { op: 'fill', locator: { by: 'placeholder', value: '请输入检索内容' }, value: 'dense query' },
         { op: 'click', locator: { by: 'role', value: 'button', name: '测试' } },
-        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/recall_channels', equals: ['dense'] },
-        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/query_function', equals: 'semantic' },
+        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_URL, path: '/recall_channels', equals: ['dense'] },
+        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_URL, path: '/query_function', equals: 'semantic' },
         { op: 'click', locator: { by: 'text', value: 'BM25 词法检索' } },
         { op: 'click', locator: { by: 'text', value: '语义检索' } },
         { op: 'fill', locator: { by: 'placeholder', value: '请输入检索内容' }, value: 'bm25 query' },
         { op: 'click', locator: { by: 'role', value: 'button', name: '测试' } },
-        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/recall_channels', equals: ['bm25'] },
-        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/query_function', equals: 'semantic' },
+        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_URL, path: '/recall_channels', equals: ['bm25'] },
+        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_URL, path: '/query_function', equals: 'semantic' },
         { op: 'click', locator: { by: 'text', value: '语义检索' } },
         { op: 'fill', locator: { by: 'placeholder', value: '请输入检索内容' }, value: 'mixed query' },
         { op: 'click', locator: { by: 'role', value: 'button', name: '测试' } },
-        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/recall_channels', equals: ['dense', 'bm25'] },
-        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_ENDPOINT, path: '/query_function', equals: 'mixed' },
+        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_URL, path: '/recall_channels', equals: ['dense', 'bm25'] },
+        { op: 'assertRequestJson', urlPattern: PR_1684_QUERY_URL, path: '/query_function', equals: 'mixed' },
       ],
       [querySuccessMock()],
     ),

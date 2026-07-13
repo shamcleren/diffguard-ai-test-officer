@@ -6,7 +6,7 @@ import { stringifyCanonicalJson } from '../runtime/canonicalJson.js';
 import { createDiagnosticSanitizer } from '../runtime/diagnosticSanitizer.js';
 import type { RepositoryScan } from '../scanners/repositoryScanner.js';
 import type { ChangeAnalysis } from '../types.js';
-import type { WorkspaceHandle } from '../workspace/workspaceManager.js';
+import { FULL_GIT_OID, type WorkspaceHandle } from '../workspace/workspaceManager.js';
 import {
   collectCheckoutEvidenceFromWorkspace,
   isTrustedCheckoutEvidence,
@@ -52,6 +52,7 @@ type BrowserLocator = Extract<BrowserStep, { op: 'click' }>['locator'];
 interface RecallExecutionEvidence {
   routePath: string;
   queryEndpoint: string;
+  queryUrl: string;
   settingsLabel: string;
   queryPlaceholder: string;
   submitRole: 'button';
@@ -128,8 +129,8 @@ const RECALL_REQUIREMENTS: readonly RiskRequirement[] = Object.freeze([
     matches: (item, trusted, evidence) => evidence !== undefined
       && matchesRecallBrowserItem(item, 'recall-payload-mapping', trusted, evidence, 'browser-request')
       && item.action.kind === 'browser'
-      && hasExactSuccessfulQueryMock(item.action, evidence as RecallExecutionEvidence)
-      && matchesPayloadSteps(item.action.steps, evidence as RecallExecutionEvidence)
+      && hasExactSuccessfulQueryMock(item.action, evidence as RecallExecutionEvidence, trusted)
+      && matchesPayloadSteps(item.action.steps, evidence as RecallExecutionEvidence, trusted)
       && /recall_channels/i.test(item.oracle) && /query_function/i.test(item.oracle),
   },
   {
@@ -146,7 +147,7 @@ const RECALL_REQUIREMENTS: readonly RiskRequirement[] = Object.freeze([
     matches: (item, trusted, evidence) => evidence !== undefined
       && matchesRecallBrowserItem(item, 'recall-result-summary', trusted, evidence, 'browser-dom')
       && item.action.kind === 'browser'
-      && hasExactSuccessfulQueryMock(item.action, evidence as RecallExecutionEvidence)
+      && hasExactSuccessfulQueryMock(item.action, evidence as RecallExecutionEvidence, trusted)
       && matchesResultSummarySteps(item.action.steps, evidence as RecallExecutionEvidence)
       && /(?:结果摘要|result summary)/i.test(item.oracle) && /(?:选择|selected|channel|通道)/i.test(item.oracle),
   },
@@ -167,7 +168,9 @@ function matchesRecallBrowserItem(
     && item.action.steps[0]?.op === 'goto'
     && item.action.steps[0].path === recallEvidence.routePath
     && item.action.steps.slice(1).every((step) => step.op !== 'goto')
-    && item.action.routeMocks.every((route) => route.urlPattern === recallEvidence.queryEndpoint);
+    && item.action.routeMocks.every((route) => matchesExactTrustedRequestUrl(
+      route.urlPattern, trustedBrowserBaseUrl, recallEvidence.queryEndpoint,
+    ));
 }
 
 function evidenceKind(entry: TestPlanItem['evidence'][number]): string {
@@ -221,7 +224,11 @@ function matchesStateModeSteps(steps: readonly BrowserStep[], evidence: RecallEx
   return !awaitingAssertion && observed.join(',') === 'dense,mixed,bm25';
 }
 
-function matchesPayloadSteps(steps: readonly BrowserStep[], evidence: RecallExecutionEvidence): boolean {
+function matchesPayloadSteps(
+  steps: readonly BrowserStep[],
+  evidence: RecallExecutionEvidence,
+  trustedBrowserBaseUrl: string | undefined,
+): boolean {
   let mode: RecallMode = 'dense';
   let queryFilled = false;
   const submissions: RecallMode[] = [];
@@ -238,7 +245,8 @@ function matchesPayloadSteps(steps: readonly BrowserStep[], evidence: RecallExec
         if (!queryFilled) return false;
         const expected = expectedPayload(mode, evidence);
         const assertions = semantic.slice(index + 1, index + 3);
-        if (assertions.length !== 2 || !hasExactPayloadAssertions(assertions, expected, evidence.queryEndpoint)) return false;
+        if (assertions.length !== 2
+          || !hasExactPayloadAssertions(assertions, expected, evidence, trustedBrowserBaseUrl)) return false;
         submissions.push(mode);
         queryFilled = false;
         index += 2;
@@ -374,28 +382,39 @@ function expectedPayload(mode: RecallMode, evidence: RecallExecutionEvidence): {
 function hasExactPayloadAssertions(
   assertions: readonly BrowserStep[],
   expected: { channels: string[]; queryFunction: string },
-  endpoint: string,
+  evidence: RecallExecutionEvidence,
+  trustedBrowserBaseUrl: string | undefined,
 ): boolean {
   const recall = assertions.find((step) => step.op === 'assertRequestJson' && step.path === '/recall_channels');
   const query = assertions.find((step) => step.op === 'assertRequestJson' && step.path === '/query_function');
   return Boolean(recall?.op === 'assertRequestJson' && query?.op === 'assertRequestJson'
-    && recall.urlPattern === endpoint && query.urlPattern === endpoint
+    && matchesExactTrustedRequestUrl(recall.urlPattern, trustedBrowserBaseUrl, evidence.queryEndpoint)
+    && matchesExactTrustedRequestUrl(query.urlPattern, trustedBrowserBaseUrl, evidence.queryEndpoint)
     && stringifyCanonicalJson(recall.equals) === stringifyCanonicalJson(expected.channels)
     && query.equals === expected.queryFunction);
 }
 
-function hasExactSuccessfulQueryMock(action: BrowserAction, evidence: RecallExecutionEvidence): boolean {
-  return action.routeMocks.length > 0 && action.routeMocks.every((route) => route.urlPattern === evidence.queryEndpoint)
-    && action.routeMocks.some((route) => route.urlPattern === evidence.queryEndpoint
+function hasExactSuccessfulQueryMock(
+  action: BrowserAction,
+  evidence: RecallExecutionEvidence,
+  trustedBrowserBaseUrl: string | undefined,
+): boolean {
+  return action.routeMocks.length > 0 && action.routeMocks.every((route) => matchesExactTrustedRequestUrl(
+    route.urlPattern, trustedBrowserBaseUrl, evidence.queryEndpoint,
+  ))
+    && action.routeMocks.some((route) => matchesExactTrustedRequestUrl(
+      route.urlPattern, trustedBrowserBaseUrl, evidence.queryEndpoint,
+    )
       && route.status >= 200 && route.status < 300 && route.body !== undefined);
 }
 
 function extractRecallExecutionEvidence(
   input: TrustedCheckoutEvidence | undefined,
   expectedRevision: string | undefined,
+  trustedBrowserBaseUrl: string | undefined,
 ): RecallExecutionEvidence | undefined {
   if (!input || !isTrustedCheckoutEvidence(input) || !expectedRevision
-    || input.revision !== expectedRevision || !/^[0-9a-f]{40}$/i.test(input.revision)) return undefined;
+    || input.revision !== expectedRevision || !FULL_GIT_OID.test(input.revision)) return undefined;
   const clips = input.relevantFileClips;
 
   const page = clips.find((clip) => /placeholder\s*=/.test(clip.content) && /<(?:bk-)?button\b/i.test(clip.content));
@@ -408,6 +427,7 @@ function extractRecallExecutionEvidence(
 
   const routePath = extractRoutePath(router.content, page.path);
   const queryEndpoint = extractQueryEndpoint(query.content);
+  const queryUrl = queryEndpoint ? resolveTrustedRequestUrl(trustedBrowserBaseUrl, queryEndpoint) : undefined;
   const channels = extractChannels(settings.content);
   const settingsLabel = capture(settings.content, /label\s*=\s*["']([^"']+)["'][\s\S]{0,800}?v-for\s*=\s*["'][^"']*recall/i);
   const queryPlaceholder = capture(page.content, /placeholder\s*=\s*["']([^"']+)["']/i);
@@ -419,11 +439,12 @@ function extractRecallExecutionEvidence(
     .flatMap((match) => (match[1] ?? '').split(/\s+/));
   const resultMainClass = resultClasses.find((value) => /result.*main|main.*result/i.test(value));
   const resultParamsClass = resultClasses.find((value) => /params/i.test(value) && value !== resultMainClass);
-  if (!routePath || !queryEndpoint || !channels?.dense || !channels.bm25 || !settingsLabel || !queryPlaceholder
+  if (!routePath || !queryEndpoint || !queryUrl || !channels?.dense || !channels.bm25 || !settingsLabel || !queryPlaceholder
     || !submitName || !rrfLabel || !sliderClass || !resultMainClass || !resultParamsClass) return undefined;
   return {
     routePath,
     queryEndpoint,
+    queryUrl,
     settingsLabel,
     queryPlaceholder,
     submitRole: 'button',
@@ -493,6 +514,7 @@ function sanitizeRecallEvidence(
   return {
     routePath: clipText(evidence.routePath, PLANNER_PROMPT_LIMITS.fieldCharacters, sanitizer),
     queryEndpoint: clipText(evidence.queryEndpoint, PLANNER_PROMPT_LIMITS.fieldCharacters, sanitizer),
+    queryUrl: clipText(evidence.queryUrl, PLANNER_PROMPT_LIMITS.fieldCharacters, sanitizer),
     settingsLabel: clipText(evidence.settingsLabel, 512, sanitizer),
     queryPlaceholder: clipText(evidence.queryPlaceholder, 512, sanitizer),
     submitRole: 'button',
@@ -534,9 +556,13 @@ export async function planGenericTests(input: PlanGenericTestsInput): Promise<Te
       };
     }
   }
-  const effectiveBaselineGaps = checkoutEvidenceGap ? [...baselineGaps, checkoutEvidenceGap] : baselineGaps;
-  const recallEvidence = extractRecallExecutionEvidence(trustedCheckoutEvidence, input.context.source?.headSha);
   const trustedBrowserBaseUrl = normalizeTrustedBrowserBaseUrl(input.webBaseUrl ?? input.scan.entrypoints.web);
+  const effectiveBaselineGaps = checkoutEvidenceGap ? [...baselineGaps, checkoutEvidenceGap] : baselineGaps;
+  const recallEvidence = extractRecallExecutionEvidence(
+    trustedCheckoutEvidence,
+    input.context.source?.headSha,
+    trustedBrowserBaseUrl,
+  );
   const planningPrompt = await buildPlanningPrompt(input, baseline, requirements, trustedBrowserBaseUrl, recallEvidence, sanitizer);
 
   let candidate: TestPlan | undefined;
@@ -799,12 +825,45 @@ function isExecutableItem(item: TestPlanItem, trustedBrowserBaseUrl: string | un
 
 function normalizeTrustedBrowserBaseUrl(value: string | undefined): string | undefined {
   if (!value) return undefined;
+  if (value !== value.trim()) throw new Error('Trusted browser base URL must not contain leading or trailing whitespace.');
   let url: URL;
   try { url = new URL(value); } catch { throw new Error('Trusted browser base URL must be an absolute HTTP(S) URL.'); }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error('Trusted browser base URL must be a credential-free HTTP(S) URL.');
   }
   return url.href.replace(/\/$/, '');
+}
+
+function resolveTrustedRequestUrl(
+  trustedBrowserBaseUrl: string | undefined,
+  endpoint: string,
+): string | undefined {
+  if (!trustedBrowserBaseUrl || !endpoint.startsWith('/') || endpoint.startsWith('//')
+    || endpoint.includes('\\') || /[\u0000-\u0020\u007f]/.test(endpoint)) return undefined;
+  try {
+    const trusted = new URL(trustedBrowserBaseUrl);
+    const resolved = new URL(endpoint, `${trusted.origin}/`);
+    if (resolved.origin !== trusted.origin || resolved.username || resolved.password || resolved.search || resolved.hash
+      || resolved.pathname !== endpoint) return undefined;
+    return resolved.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function matchesExactTrustedRequestUrl(
+  candidate: string,
+  trustedBrowserBaseUrl: string | undefined,
+  endpoint: string,
+): boolean {
+  const expected = resolveTrustedRequestUrl(trustedBrowserBaseUrl, endpoint);
+  if (!expected || candidate !== expected) return false;
+  try {
+    const parsed = new URL(candidate);
+    return parsed.href === candidate && !parsed.username && !parsed.password && !parsed.search && !parsed.hash;
+  } catch {
+    return false;
+  }
 }
 
 function isTrustedBrowserBaseUrl(candidate: string, trusted: string | undefined): boolean {

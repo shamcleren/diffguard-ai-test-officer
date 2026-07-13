@@ -14,12 +14,14 @@ import {
   PR_1684_EVIDENCE_PATHS,
   PR_1684_HEAD_FILE_EXCERPTS,
   PR_1684_QUERY_ENDPOINT,
+  PR_1684_QUERY_URL,
   PR_1684_RUNTIME_PLAN,
   PR_1684_SCAN,
   PR_1684_WEB_BASE_URL,
 } from './fixtures/pr1684.js';
 import { PLANNER_PROMPT_LIMITS, planGenericTests } from './genericTestPlanPlanner.js';
 import type { TestPlan, TestPlanItem } from './testPlan.js';
+import { validateTestPlan } from './testPlanValidator.js';
 
 class SequenceRuntime implements AgentRuntime {
   readonly kind = 'openai-compatible' as const;
@@ -103,9 +105,12 @@ function browserItem(
 }
 
 let pr1684HeadDir = '';
+let pr1684BaseDir = '';
 
 before(async () => {
   pr1684HeadDir = await mkdtemp(join(tmpdir(), 'pr1684-head-'));
+  pr1684BaseDir = await mkdtemp(join(tmpdir(), 'pr1684-base-'));
+  await mkdir(join(pr1684BaseDir, 'src/frontend/website'), { recursive: true });
   for (const [path, content] of Object.entries(PR_1684_HEAD_FILE_EXCERPTS)) {
     const target = join(pr1684HeadDir, path);
     await mkdir(dirname(target), { recursive: true });
@@ -115,6 +120,7 @@ before(async () => {
 
 after(async () => {
   if (pr1684HeadDir) await rm(pr1684HeadDir, { recursive: true, force: true });
+  if (pr1684BaseDir) await rm(pr1684BaseDir, { recursive: true, force: true });
 });
 
 function pr1684EvidenceInput() {
@@ -165,6 +171,7 @@ test('plans dedicated recall-channel coverage from the exact PR head workspace',
   assert.match(PR_1684_CONTEXT.diffText, /语义检索|BM25 词法/);
   assert.match(PR_1684_CONTEXT.diffText, /rrf_weights|query_function/);
   assert.equal(PR_1684_QUERY_ENDPOINT, '/api/proxy/bkaidev/resource/knowledgebase/v1/knowledgebase/query/');
+  assert.equal(PR_1684_QUERY_URL, 'http://127.0.0.1:3000/api/proxy/bkaidev/resource/knowledgebase/v1/knowledgebase/query/');
   assert.doesNotMatch(PR_1684_CONTEXT.diffText, /routerPath|queryEndpoint/);
   const checkoutClips = Object.values(PR_1684_HEAD_FILE_EXCERPTS).join('\n');
   assert.match(checkoutClips, /agent-develop[\s\S]*knowledgebase-search/);
@@ -210,6 +217,95 @@ test('plans dedicated recall-channel coverage from the exact PR head workspace',
   assert.equal(contract.$defs?.generatedArtifact?.additionalProperties, false);
   assert.ok(contract.$defs?.generatedArtifact?.required?.includes('relativePath'));
   assert.deepEqual(contract.required, ['version', 'items', 'generatedArtifacts', 'gaps']);
+});
+
+test('PR 1684 planner output satisfies the Task 6 execution policy with absolute trusted request URLs', async () => {
+  const plan = await planGenericTests({
+    context: PR_1684_CONTEXT,
+    scan: PR_1684_SCAN,
+    changeAnalysis: PR_1684_ANALYSIS,
+    runtime: new SequenceRuntime([PR_1684_RUNTIME_PLAN]),
+    browserMock: 'allow',
+    webBaseUrl: PR_1684_WEB_BASE_URL,
+    ...pr1684EvidenceInput(),
+  });
+
+  const validated = validateTestPlan(plan, {
+    scan: PR_1684_SCAN,
+    baseRoot: pr1684BaseDir,
+    headRoot: pr1684HeadDir,
+    browserMocks: 'allow',
+    allowedEnvKeys: [],
+    allowedOrigins: [new URL(PR_1684_WEB_BASE_URL).origin],
+    allowPrivateNetworkOrigins: true,
+  });
+  assert.equal(validated.items.length, plan.items.length);
+  assert.equal(validated.items.filter((item) => item.source.startsWith('requirement:recall-')).length, 5);
+  for (const item of validated.items) {
+    if (item.action.kind !== 'browser') continue;
+    for (const route of item.action.routeMocks) assert.equal(route.urlPattern, PR_1684_QUERY_URL);
+    for (const step of item.action.steps) {
+      if (step.op === 'assertRequestJson') assert.equal(step.urlPattern, PR_1684_QUERY_URL);
+    }
+  }
+});
+
+test('accepts SHA-256 revision-bound PR context and rejects URL patterns outside its trusted origin', async () => {
+  const sha256 = 'a'.repeat(64);
+  const context = structuredClone(PR_1684_CONTEXT);
+  assert.ok(context.source);
+  context.source.headSha = sha256;
+  const accepted = await planGenericTests({
+    context,
+    scan: PR_1684_SCAN,
+    changeAnalysis: PR_1684_ANALYSIS,
+    runtime: new SequenceRuntime([PR_1684_RUNTIME_PLAN]),
+    browserMock: 'allow',
+    webBaseUrl: PR_1684_WEB_BASE_URL,
+    workspace: { headDir: pr1684HeadDir, revisions: { head: sha256 } },
+    evidencePaths: PR_1684_EVIDENCE_PATHS,
+  });
+  assert.equal(accepted.gaps.some((gap) => gap.severity === 'blocking'), false);
+
+  for (const urlPattern of [
+    '/api/proxy/query/',
+    'https://evil.example/api/proxy/query/',
+    `${PR_1684_QUERY_URL}?unexpected=true`,
+    `${PR_1684_QUERY_URL}#unexpected`,
+    PR_1684_QUERY_URL.replace('http://', 'http://user@'),
+  ]) {
+    const candidate = mutateRecallPlan('RECALL-PAYLOAD-MAPPING', (item) => {
+      if (item.action.kind !== 'browser') return;
+      item.action.routeMocks = item.action.routeMocks.map((route) => ({ ...route, urlPattern }));
+      item.action.steps = item.action.steps.map((step) => step.op === 'assertRequestJson'
+        ? { ...step, urlPattern }
+        : step);
+    });
+    const rejected = await planGenericTests({
+      context: PR_1684_CONTEXT,
+      scan: PR_1684_SCAN,
+      changeAnalysis: PR_1684_ANALYSIS,
+      runtime: new SequenceRuntime([candidate, candidate]),
+      browserMock: 'allow',
+      webBaseUrl: PR_1684_WEB_BASE_URL,
+      ...pr1684EvidenceInput(),
+    });
+    assert.ok(rejected.gaps.some((gap) => gap.code === 'high-risk-coverage-missing' && gap.severity === 'blocking'));
+  }
+});
+
+test('rejects a trusted browser base URL with leading or trailing whitespace before URL parsing', async () => {
+  for (const webBaseUrl of [` ${PR_1684_WEB_BASE_URL}`, `${PR_1684_WEB_BASE_URL} `]) {
+    await assert.rejects(planGenericTests({
+      context: PR_1684_CONTEXT,
+      scan: PR_1684_SCAN,
+      changeAnalysis: PR_1684_ANALYSIS,
+      runtime: new SequenceRuntime([PR_1684_RUNTIME_PLAN]),
+      browserMock: 'allow',
+      webBaseUrl,
+      ...pr1684EvidenceInput(),
+    }), /trusted browser base URL/i);
+  }
 });
 
 test('keeps safe deterministic native coverage and discloses skipped package-manager commands', async () => {

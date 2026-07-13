@@ -16,9 +16,11 @@ const evidenceKinds = [
 const strictObject = (properties: Record<string, unknown>, required: string[]) => ({
   type: 'object', properties, required, additionalProperties: false,
 });
-const nonBlankString = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength, pattern: '\\S' });
+const nonBlankString = (maxLength: number) => ({
+  type: 'string', minLength: 1, maxLength, pattern: '^(?:\\S|\\S[\\s\\S]*\\S)$',
+});
 const absoluteHttpUrl = (maxLength: number) => ({
-  ...nonBlankString(maxLength), format: 'uri', pattern: '^https?://',
+  ...nonBlankString(maxLength), format: 'uri', pattern: '^https?://\\S+$',
 });
 
 export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
@@ -99,7 +101,7 @@ export const TEST_PLAN_JSON_SCHEMA = Object.freeze({
     jsonPointer: {
       type: 'string',
       maxLength: 2048,
-      pattern: '^(?:/(?:[^/~\\u0000-\\u001F\\u007F]|~[01]){0,256}){0,64}$',
+      pattern: '^(?:/(?=[^/]{0,256}(?:/|$))(?:[^/~\\u0000-\\u001F\\u007F]|~[01]){0,256}){0,64}$',
       not: { pattern: '(?:^|/)(?:__proto__|prototype|constructor)(?:/|$)' },
     },
     jsonValue: {

@@ -20,10 +20,24 @@ export const TEST_PLAN_LIMITS = Object.freeze({
   untrustedArrayLength: 512,
 });
 
-const nonEmptyText = (maximum: number) => z.string().trim().min(1).max(maximum);
-const absoluteHttpUrl = (maximum: number) => nonEmptyText(maximum).url().refine((value) => {
-  try { return ['http:', 'https:'].includes(new URL(value).protocol); } catch { return false; }
-}, 'URL must be an absolute HTTP(S) URL.');
+const nonEmptyText = (maximum: number) => z.string().min(1).max(maximum).superRefine((value, context) => {
+  if (value !== value.trim()) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: 'String must not contain leading or trailing whitespace.' });
+  }
+});
+const absoluteHttpUrl = (maximum: number) => z.string().min(1).max(maximum).superRefine((value, context) => {
+  if (value !== value.trim()) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: 'URL must not contain leading or trailing whitespace.' });
+    return;
+  }
+  try {
+    if (!['http:', 'https:'].includes(new URL(value).protocol)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'URL must be an absolute HTTP(S) URL.' });
+    }
+  } catch {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: 'URL must be an absolute HTTP(S) URL.' });
+  }
+});
 const boundedString = z.string().max(TEST_PLAN_LIMITS.stringCharacters);
 const generatedPathSchema = z.string().min(1).max(4_096)
   .regex(/^[A-Za-z0-9._/-]+$/, 'Generated artifact paths must use portable ASCII characters.')

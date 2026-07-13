@@ -47,6 +47,20 @@ test('Draft 2020 schema and TestPlan Zod schema agree on expressible valid input
       plan.items[0]!.timeoutMs = 1_800_000;
       plan.items[0]!.action.routeMocks.push({ urlPattern: '/api/query/', method: 'POST', status: 200, body: null });
     }),
+    mutate(validPlan(), (plan) => {
+      plan.items[0]!.evidence = [{ kind: 'browser-request', description: 'Observed  request payload' }];
+      plan.items[0]!.action.start = {
+        bin: 'node', args: ['tests/server.mjs'], cwd: '.', envKeys: ['CI'],
+      };
+      plan.items[0]!.action.routeMocks.push({
+        urlPattern: 'https://example.test/api/query/', method: 'POST', status: 201,
+        headers: { 'x-test': 'yes' }, body: { ok: true },
+      });
+      plan.items[0]!.action.steps.push({
+        op: 'click', locator: { by: 'role', value: 'button', name: 'Run query' },
+      });
+      plan.gaps.push({ code: 'optional-gap', detail: 'Optional warning is retained.', severity: 'warning' });
+    }),
   ];
   for (const [index, candidate] of valid.entries()) assertParity(candidate, true, `valid-${index}`);
 });
@@ -113,8 +127,45 @@ test('Draft 2020 schema and TestPlan Zod schema agree on expressible invalid inp
         op: 'assertRequestJson', urlPattern: '/api/', path: `${'/x'.repeat(65)}`, equals: 1,
       });
     }),
+    mutate(validPlan(), (plan) => {
+      plan.items[0]!.action.steps.push({
+        op: 'assertRequestJson', urlPattern: '/api/', path: `/${'~0'.repeat(200)}`, equals: 1,
+      });
+    }),
+    mutate(validPlan(), (plan) => { plan.items[0]!.title = `${'x'.repeat(512)} `; }),
+    mutate(validPlan(), (plan) => { plan.items[0]!.title = ' Browser behavior check'; }),
+    mutate(validPlan(), (plan) => { plan.items[0]!.title = 'Browser behavior check\n'; }),
+    mutate(validPlan(), (plan) => { plan.items[0]!.action.baseUrl = ' https://example.test/app'; }),
+    mutate(validPlan(), (plan) => { plan.items[0]!.action.baseUrl = 'https://example.test/app\n'; }),
+    validActionPlan({
+      kind: 'http', method: 'GET', url: 'https://example.test/query ',
+      assertions: [{ kind: 'status', equals: 200 }],
+    }),
+    validActionPlan({
+      kind: 'native', command: { bin: 'vitest ', args: [], cwd: '.', envKeys: [] }, expectedExitCode: 0,
+    }),
+    validActionPlan({
+      kind: 'mock', journalUrl: 'https://example.test/journal ',
+      request: { method: 'POST', path: '/events' }, assertions: { count: { min: 1 } },
+    }),
   ];
   for (const [index, candidate] of invalid.entries()) assertParity(candidate, false, `invalid-${index}`);
+});
+
+test('accepted TestPlan strings preserve their exact input instead of being silently trimmed', () => {
+  const candidate = validPlan();
+  candidate.items[0]!.title = 'Browser  behavior check';
+  candidate.items[0]!.risk.reason = 'User-visible  behavior changed.';
+  candidate.items[0]!.action.steps.push({
+    op: 'assertRequestJson', urlPattern: 'https://example.test/api/query/', path: '', equals: true,
+  });
+
+  const parsed = TEST_PLAN_SCHEMA.parse(candidate);
+  assert.equal(parsed.items[0]?.title, candidate.items[0]!.title);
+  assert.equal(parsed.items[0]?.risk.reason, candidate.items[0]!.risk.reason);
+  const lastStep = parsed.items[0]?.action.kind === 'browser' ? parsed.items[0].action.steps.at(-1) : undefined;
+  assert.ok(lastStep?.op === 'assertRequestJson');
+  assert.equal(lastStep.urlPattern, 'https://example.test/api/query/');
 });
 
 test('Draft 2020 schema and TestPlan Zod schema both reject malformed HTTP header names', () => {
@@ -184,13 +235,14 @@ interface MutablePlan {
     risk: { level: 'high'; reason: string };
     source: string;
     oracle: string;
-    evidence: string[];
+    evidence: Array<string | { kind: string; description: string }>;
     timeoutMs: number;
     action: {
       kind: 'browser';
       baseUrl: string;
       routeMocks: Array<{ urlPattern: string; method?: string; status: number; headers?: Record<string, string>; body?: unknown }>;
       steps: Array<Record<string, unknown>>;
+      start?: { bin: string; args: string[]; cwd: string; envKeys: string[] };
     };
   }>;
   generatedArtifacts: Array<{ relativePath: string; content: string; purpose: 'test' | 'fixture' | 'mock' }>;
