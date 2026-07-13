@@ -35,6 +35,7 @@ export interface BrowserLike {
 export interface BrowserContextLike {
   newPage(): Promise<PageLike>;
   route(pattern: string, handler: (route: RouteLike) => void | Promise<void>): Promise<unknown>;
+  routeWebSocket(pattern: string, handler: (route: WebSocketRouteLike) => void | Promise<void>): Promise<unknown>;
   close(): Promise<void>;
   tracing?: TracingLike;
 }
@@ -91,6 +92,10 @@ export interface RouteLike {
   fulfill(options: { status: number; headers?: Record<string, string>; body?: string }): Promise<void>;
   continue(): Promise<void>;
   abort(errorCode?: string): Promise<void>;
+}
+
+export interface WebSocketRouteLike {
+  close(options?: { code?: number; reason?: string }): Promise<void>;
 }
 
 export interface BrowserActionRunnerOptions {
@@ -246,8 +251,8 @@ export class BrowserActionRunner implements ActionRunner {
       if (page && !scope.signal.aborted) {
         try {
           const screenshotPath = await safeArtifactPath(context.evidenceRoot, item.id, 'screenshot.png');
-          await page.screenshot({ path: screenshotPath, timeout: remainingMs(scope.deadline) });
-          if (await isBoundedEvidenceFile(screenshotPath, context.evidenceRoot)) files.push({ kind: 'screenshot', path: screenshotPath });
+          const completed = await settleValue(Promise.resolve().then(() => page!.screenshot({ path: screenshotPath, timeout: remainingMs(scope.deadline) })).then(() => true), boundedCleanupMs(scope.deadline));
+          if (completed === true && await isBoundedEvidenceFile(screenshotPath, context.evidenceRoot)) files.push({ kind: 'screenshot', path: screenshotPath });
           else await removeEvidenceFile(screenshotPath, context.evidenceRoot);
         } catch { /* evidence failures never mask the action result */ }
       }
@@ -314,7 +319,7 @@ export class BrowserActionRunner implements ActionRunner {
       if (mock.body !== undefined && Buffer.byteLength(stringifyCanonicalJson(mock.body), 'utf8') > MAX_ROUTE_BODY_BYTES) throw new Error('Browser route mock body is too large.');
       validateHeaders(mock.headers);
     }
-    await browserContext.route('**/*', async (route) => {
+      await browserContext.route('**/*', async (route) => {
       try {
         const request = route.request?.();
         if (!request) { await route.abort('blockedbyclient'); return; }
@@ -332,6 +337,9 @@ export class BrowserActionRunner implements ActionRunner {
       } catch {
         await route.abort('blockedbyclient').catch(() => undefined);
       }
+      });
+    await browserContext.routeWebSocket('**/*', async (webSocket) => {
+      await webSocket.close({ code: 1008, reason: 'Browser WebSocket traffic is denied by policy.' }).catch(() => undefined);
     });
   }
 
@@ -497,7 +505,7 @@ function assertBrowserServiceHandle(value: unknown): asserts value is Awaited<Re
 }
 function providerFromUnknown(value: unknown): BrowserProvider { if (!value || typeof value !== 'object' || typeof (value as { launch?: unknown }).launch !== 'function') throw new BrowserEnvironmentError(); return value as BrowserProvider; }
 function assertBrowser(value: BrowserLike): void { if (!value || typeof value.newContext !== 'function' || typeof value.close !== 'function') throw new BrowserEnvironmentError(); }
-function assertBrowserContext(value: BrowserContextLike): void { if (!value || typeof value.newPage !== 'function' || typeof value.route !== 'function' || typeof value.close !== 'function' || !value.tracing || typeof value.tracing.start !== 'function' || typeof value.tracing.stop !== 'function') throw new BrowserEnvironmentError(); }
+function assertBrowserContext(value: BrowserContextLike): void { if (!value || typeof value.newPage !== 'function' || typeof value.route !== 'function' || typeof value.routeWebSocket !== 'function' || typeof value.close !== 'function' || !value.tracing || typeof value.tracing.start !== 'function' || typeof value.tracing.stop !== 'function') throw new BrowserEnvironmentError(); }
 function assertPage(value: PageLike): void { if (!value || typeof value.goto !== 'function' || typeof value.locator !== 'function' || typeof value.screenshot !== 'function' || typeof value.close !== 'function') throw new BrowserEnvironmentError(); }
 
 function parseBaseUrl(value: string): URL { if (!ABSOLUTE_URL.test(value)) throw new Error('Invalid URL.'); const url = new URL(value); if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid URL.'); return url; }

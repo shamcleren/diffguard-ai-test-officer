@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestPlanItem } from '../planners/testPlan.js';
 import type { WorkspaceHandle } from '../workspace/workspaceManager.js';
-import { BrowserActionRunner, type BrowserProvider, type RouteLike } from './browserActionRunner.js';
+import { BrowserActionRunner, type BrowserLike, type BrowserProvider, type RouteLike, type WebSocketRouteLike } from './browserActionRunner.js';
 
 test('browser runner executes ordered locator steps, captures request evidence, and closes owned resources', async () => {
   const fake = new FakeBrowser();
@@ -30,6 +30,7 @@ test('browser runner executes ordered locator steps, captures request evidence, 
   assert.equal(fake.page.closed, true);
   assert.equal(fake.context.tracing.started, true);
   assert.equal(fake.context.tracing.stopped, true);
+  assert.deepEqual(fake.context.webSocketRoutes, ['**/*']);
   assert.deepEqual(fake.page.calls.map((call) => call[0]), ['goto', 'fill', 'click', 'visible', 'text']);
   assert.ok(result.evidence.requests?.some((entry) => entry.matched));
   assert.ok(result.evidence.files?.some((entry) => entry.kind === 'screenshot'));
@@ -59,6 +60,39 @@ test('browser runner blocks route mocks outside the allowed origin', async () =>
   assert.equal(result.status, 'not_run');
   assert.equal(result.category, 'environment');
   assert.equal(fake.context.routes.length, 0);
+});
+
+test('browser runner denies private and cross-origin WebSockets through the context route', async () => {
+  const fake = new FakeBrowser();
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({}), context(root));
+  assert.equal(result.status, 'passed');
+  assert.equal(await fake.context.triggerWebSocket('ws://127.0.0.1/private'), true);
+  assert.equal(await fake.context.triggerWebSocket('wss://evil.test/socket'), true);
+});
+
+test('browser runner fails closed when WebSocket routing is unavailable', async () => {
+  const fake = new FakeBrowser();
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const browserWithoutWebSockets = {
+    ...fake.browser,
+    newContext: async (options: { baseURL: string; serviceWorkers: 'block'; recordVideo?: { dir: string } }) => {
+      const contextWithoutWebSockets = {
+        newPage: fake.context.newPage.bind(fake.context),
+        route: fake.context.route.bind(fake.context),
+        close: fake.context.close.bind(fake.context),
+        tracing: fake.context.tracing,
+      };
+      if (options.recordVideo) fake.context.enableVideo(options.recordVideo.dir, (path) => { fake.videoPath = path; });
+      return contextWithoutWebSockets;
+    },
+  };
+  const providerWithoutWebSockets = { launch: async () => browserWithoutWebSockets as unknown as BrowserLike } as unknown as BrowserProvider;
+  const result = await new BrowserActionRunner({ provider: providerWithoutWebSockets, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({}), context(root));
+  assert.equal(result.status, 'not_run');
+  assert.equal(result.category, 'environment');
 });
 
 test('browser runner re-resolves every navigation and fails closed on DNS rebinding to private space', async () => {
@@ -255,6 +289,16 @@ test('browser runner bounds hanging video finalization', async () => {
   assert.ok(Date.now() - started < 500);
 });
 
+test('browser runner bounds a hanging failure screenshot', async () => {
+  const fake = new FakeBrowser({ hangScreenshot: true });
+  const root = `/tmp/diffguard-browser-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await mkdir(root, { recursive: true });
+  const started = Date.now();
+  const result = await new BrowserActionRunner({ provider: fake.provider, resolve: async () => [{ address: '93.184.216.34' }] }).run(browserItem({ timeoutMs: 50, steps: [{ op: 'assertText', locator: { by: 'text', value: 'Result' }, value: 'wrong' }] }), context(root));
+  assert.equal(result.status, 'failed');
+  assert.ok(Date.now() - started < 500);
+});
+
 function browserItem(overrides: Partial<Extract<TestPlanItem['action'], { kind: 'browser' }>> & { timeoutMs?: number; evidence?: TestPlanItem['evidence'] } = {}): TestPlanItem {
   const { timeoutMs, evidence, ...action } = overrides;
   return {
@@ -291,9 +335,10 @@ class FakeBrowser {
   readonly browser = { closed: false, newContext: async (options: { baseURL: string; serviceWorkers: 'block'; recordVideo?: { dir: string } }) => { if (options.recordVideo) this.context.enableVideo(options.recordVideo.dir, (path) => { this.videoPath = path; }); return this.context; }, close: async () => { this.lifecycle.push('browser'); this.browser.closed = true; } };
   readonly provider: BrowserProvider = { launch: async (options) => { this.launchOptions = options; return this.browser; } };
 
-  constructor(options: { blockGoto?: boolean; video?: boolean; hangTrace?: boolean; hangVideo?: boolean } = {}) {
+  constructor(options: { blockGoto?: boolean; video?: boolean; hangTrace?: boolean; hangVideo?: boolean; hangScreenshot?: boolean } = {}) {
     this.page.blockGoto = options.blockGoto ?? false;
     this.page.emitConsole = true;
+    this.page.hangScreenshot = Boolean(options.hangScreenshot);
     this.context.tracing.hangStop = Boolean(options.hangTrace);
     this.context.hangVideo = Boolean(options.hangVideo);
     void options.video;
@@ -315,6 +360,8 @@ class FakeTracing {
 class FakeContext {
   readonly tracing = new FakeTracing();
   readonly routes: string[] = [];
+  readonly webSocketRoutes: string[] = [];
+  private webSocketHandler?: (route: WebSocketRouteLike) => void | Promise<void>;
   closed = false;
   hangVideo = false;
   private videoPath?: string;
@@ -325,6 +372,15 @@ class FakeContext {
     this.routes.push(pattern);
     void handler;
   }
+  async routeWebSocket(pattern: string, handler: (route: WebSocketRouteLike) => void | Promise<void>): Promise<void> {
+    this.webSocketRoutes.push(pattern);
+    this.webSocketHandler = handler;
+  }
+  async triggerWebSocket(_url: string): Promise<boolean> {
+    let closed = false;
+    await this.webSocketHandler?.({ close: async () => { closed = true; } });
+    return closed;
+  }
   async close(): Promise<void> { this.lifecycle.push('context'); this.closed = true; }
 }
 
@@ -332,6 +388,7 @@ class FakePage {
   blockGoto = false;
   closed = false;
   created = false;
+  hangScreenshot = false;
   calls: Array<[string, ...unknown[]]> = [];
   videoHandle?: { path(): Promise<string> };
   emitConsole = false;
@@ -345,8 +402,8 @@ class FakePage {
       this.emit('pageerror', { message: 'page failed password=page-secret' });
     }
   }
-  locator(kind: string, value: string): FakeLocator {
-    return new FakeLocator(this, kind, value);
+  locator(selector: string, _options?: Record<string, unknown>): FakeLocator {
+    return new FakeLocator(this, 'css', selector);
   }
   on(event: string, listener: (value: unknown) => void): void {
     const listeners = this.listeners.get(event) ?? new Set();
@@ -354,7 +411,7 @@ class FakePage {
   }
   off(event: string, listener: (value: unknown) => void): void { this.listeners.get(event)?.delete(listener); }
   emit(event: string, value: unknown): void { for (const listener of this.listeners.get(event) ?? []) listener(value); }
-  async screenshot(options: { path?: string }): Promise<void> { if (options.path) await writeFile(options.path, 'png'); }
+  async screenshot(options: { path?: string }): Promise<void> { if (this.hangScreenshot) await new Promise<void>(() => undefined); if (options.path) await writeFile(options.path, 'png'); }
   video(): { path(): Promise<string> } | undefined { return this.videoHandle; }
   async close(): Promise<void> { this.lifecycle.push('page'); this.closed = true; }
 }
