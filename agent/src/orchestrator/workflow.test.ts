@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { decide, runWorkflow, type WorkflowDependencies } from './workflow.js';
 import type { WorkflowInput } from '../types.js';
 import type { AgentRuntime } from '../runtime/agentRuntime.js';
 import type { WorkspaceHandle } from '../workspace/workspaceManager.js';
 import type { TestPlan } from '../planners/testPlan.js';
+import { z } from 'zod';
 
 test('decide blocks only PR-attributable high-risk failures', () => {
   assert.equal(decide([{ risk: 'high', status: 'failed', failureCategory: 'test' }]), '不建议合并');
@@ -38,7 +40,10 @@ test('generic workflow writes all bounded artifacts and always disposes runtime/
     resolveDeployContract: async () => ({ app: { name: 'fixture', repoRoot: workspace.headDir }, deploy: { type: 'native' }, entrypoints: { api: { baseUrl: 'http://localhost:3000' } } }),
     createRuntime: () => runtime,
     analyzeChange: async () => ({ summary: 'fixture', riskLevel: 'low', changedFiles: [], impactedApis: [], impactedPages: [], impactedJourneys: [], riskReasons: [] }),
-    planGenericTests: async () => plan,
+    planGenericTests: async (plannerInput) => {
+      await plannerInput.runtime.generateStructured({ task: 'fixture', systemPrompt: '', userPrompt: '', schema: z.object({}) });
+      return plan;
+    },
     validateTestPlan: () => plan,
     materializeArtifacts: async () => [],
     executeGeneric: async () => [{ id: 'MOCK-001', title: 'mock action', risk: 'low', status: 'passed', evidence: {} }],
@@ -53,6 +58,59 @@ test('generic workflow writes all bounded artifacts and always disposes runtime/
     assert.equal(cleanupCalls, 1);
     assert.equal(disposeCalls, 1);
     assert.match(await readFile(join(outDir, 'junit.xml'), 'utf8'), /MOCK-001/);
+    assert.match(await readFile(join(outDir, 'agent-events.jsonl'), 'utf8'), /fixture event/);
+    const evidence = JSON.parse(await readFile(join(outDir, 'evidence-bundle.json'), 'utf8')) as { matrix: Array<{ id: string }>; actionResults: Array<{ id: string }> };
+    assert.deepEqual(evidence.matrix.map((item) => item.id), ['MOCK-001']);
+    assert.deepEqual(evidence.actionResults.map((item) => item.id), ['MOCK-001']);
+    const run = JSON.parse(await readFile(join(outDir, 'run.json'), 'utf8')) as { runtime: { kind: string; required: boolean; eventCount: number } };
+    assert.deepEqual(run.runtime, { kind: 'disabled', required: false, eventCount: 1 });
+  } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test('generic CLI-shaped dry-run accepts the coupon diff with auto contract and writes artifacts', async () => {
+  const outDir = await mkdtemp('/tmp/diffguard-cli-task9-');
+  const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
+  try {
+    const result = await runWorkflow({
+      diffPath: join(repoRoot, 'examples/pr-diff/coupon-stack.diff'),
+      repoRoot,
+      contractPath: 'auto',
+      mode: 'dry-run',
+      llmMode: 'off',
+      runtimeMode: 'off',
+      browserMock: 'deny',
+      outDir,
+    });
+    assert.ok(result.decision);
+    for (const name of ['run.json', 'test-plan.json', 'junit.xml', 'evidence-bundle.json', 'quality-gate.json']) {
+      assert.equal(await exists(join(outDir, name)), true, name);
+    }
+  } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test('generic workflow surfaces cleanup failures instead of returning a merge decision', async () => {
+  const outDir = await mkdtemp('/tmp/diffguard-cleanup-task9-');
+  const workspace = fakeWorkflowWorkspace(() => { throw new Error('cleanup fixture failure'); });
+  const input: WorkflowInput = { contractPath: 'auto', mode: 'execute', llmMode: 'off', runtimeMode: 'off', browserMock: 'deny', outDir };
+  const plan = genericPlan();
+  const dependencies: WorkflowDependencies = {
+    collectContext: async () => ({ diffText: 'diff', changedPaths: [], rawInput: input, source: { type: 'file', repoRoot: workspace.headDir } }),
+    workspaceManager: { prepare: async () => workspace },
+    scanRepository: async () => ({ rootDir: workspace.headDir, components: [], commands: [], entrypoints: {}, relevantFiles: [], gaps: [] }),
+    resolveDeployContract: async () => ({ app: { name: 'fixture', repoRoot: workspace.headDir }, deploy: { type: 'native' }, entrypoints: { api: { baseUrl: 'http://localhost:3000' } } }),
+    createRuntime: () => fakeWorkflowRuntime(() => undefined),
+    analyzeChange: async () => ({ summary: 'fixture', riskLevel: 'low', changedFiles: [], impactedApis: [], impactedPages: [], impactedJourneys: [], riskReasons: [] }),
+    planGenericTests: async () => plan,
+    validateTestPlan: () => plan,
+    materializeArtifacts: async () => [],
+    executeGeneric: async () => [{ id: 'MOCK-001', title: 'mock action', risk: 'low', status: 'passed', evidence: {} }],
+  };
+  try {
+    await assert.rejects(runWorkflow(input, dependencies), /Workflow cleanup failed/);
   } finally {
     await rm(outDir, { recursive: true, force: true });
   }
@@ -75,7 +133,7 @@ function fakeWorkflowWorkspace(cleanup: () => void): WorkspaceHandle {
 }
 
 function fakeWorkflowRuntime(onDispose: () => void): AgentRuntime {
-  return { kind: 'disabled', required: false, connect: async () => ({ loadSession: false, prompt: false }), generateStructured: async () => { throw new Error('not expected'); }, cancel: async () => undefined, dispose: async () => onDispose() } as AgentRuntime;
+  return { kind: 'disabled', required: false, connect: async () => ({ loadSession: false, prompt: false }), generateStructured: async () => ({ value: {}, rawText: '{}', events: [{ type: 'message', text: 'fixture event', at: new Date(0).toISOString() }] }), cancel: async () => undefined, dispose: async () => onDispose() } as AgentRuntime;
 }
 
 async function exists(path: string): Promise<boolean> {

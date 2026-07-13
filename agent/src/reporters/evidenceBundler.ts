@@ -4,6 +4,7 @@ import type { GeneratedArtifact } from '../planners/testPlan.js';
 
 export interface GenericEvidenceInput {
   results: readonly ActionResult[];
+  matrix?: readonly TestMatrixItem[];
   generated?: readonly GeneratedArtifact[];
   testRunId?: string;
   changeSummary?: string;
@@ -57,7 +58,7 @@ function bundleGenericEvidence(input: GenericEvidenceInput): GenericEvidenceBund
     testRunId: input.testRunId ?? `run-${new Date().toISOString().replace(/[:.]/g, '-')}`,
     createdAt: new Date().toISOString(),
     changeSummary: redactText(input.changeSummary ?? ''),
-    matrix: [],
+    matrix: [...(input.matrix ?? [])],
     evidence,
     actionResults: results,
     generatedPatch: renderGeneratedPatch(input.generated ?? []),

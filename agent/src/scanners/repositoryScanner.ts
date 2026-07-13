@@ -608,7 +608,11 @@ function addCommand(commands: DetectedCommand[], command: DetectedCommand): void
 
 function directoryOf(relativePath: string): string {
   const directory = dirname(relativePath);
-  return directory === '.' ? '' : normalizeRelative(directory);
+  // Commands from a repository-root manifest must use the portable current
+  // directory marker. An empty cwd is semantically similar to '.', but it
+  // produces invalid planner titles and cannot pass the strict TestPlan text
+  // contract after interpolation.
+  return directory === '.' ? '.' : normalizeRelative(directory);
 }
 
 function normalizeRelative(path: string): string {

@@ -117,6 +117,12 @@ function evaluateGenericQualityGate(
       continue;
     }
     if (result.status === 'failed' && isPrAttributableFailure(result.category)) attributableFailure = true;
+    if (result.status === 'failed' && !isPrAttributableFailure(result.category)) {
+      gaps.push({
+        id: `gap-${item.id}-unattributed-failure`, severity: 'blocking',
+        title: '高风险失败无法自动归因', detail: `计划项 ${item.id} 失败分类为 ${result.category ?? 'unknown'}，无法证明是当前变更引入或已存在基线问题。`, relatedRisk: item.risk.reason,
+      });
+    }
     if (result.status === 'passed' && item.action.kind === 'mock' && /(?:real|integration|真实|集成)/i.test(`${item.source} ${item.oracle}`)) {
       gaps.push({
         id: `gap-${item.id}-mock-only`, severity: 'blocking',

@@ -25,6 +25,18 @@ test('evaluateQualityGate requires confirmation for an unexecuted high-risk brow
   assert.ok(result.gaps.some((gap) => gap.id.includes('BROWSER-001')));
 });
 
+test('generic quality gate does not approve high-risk baseline or unknown failures', () => {
+  const plan = {
+    version: 1 as const,
+    items: [{ id: 'NATIVE-001', title: 'native', comparison: 'head-only' as const, risk: { level: 'high' as const, reason: 'native' }, source: 'diff', oracle: 'exit code', evidence: ['native-exit' as const], timeoutMs: 1_000, action: { kind: 'native' as const, command: { bin: 'node', args: [], cwd: '.', envKeys: [] }, expectedExitCode: 0 } }],
+    generatedArtifacts: [], gaps: [],
+  };
+  const results = [{ id: 'NATIVE-001', title: 'native', risk: 'high' as const, status: 'failed' as const, category: 'baseline' as const, reason: 'baseline failure', evidence: {} }];
+  const result = evaluateQualityGate({ plan, results });
+  assert.equal(result.decision, '需要人工确认');
+  assert.ok(result.gaps.some((gap) => gap.id.includes('NATIVE-001')));
+});
+
 test('evaluateQualityGate requires confirmation when high-risk concerns only have generic regression coverage', () => {
   const result = evaluateQualityGate({
     matrix: [genericPassedMatrixItem()],

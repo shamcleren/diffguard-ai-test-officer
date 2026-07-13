@@ -132,19 +132,22 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
     runtime = dependencies.createRuntime
       ? dependencies.createRuntime(runtimeConfig, input, workspace)
       : createAgentRuntime(runtimeConfig, { llmConfig, llmClient: llm, diagnosticEnv: process.env });
+    const runtimeEvents: AgentEvent[] = [];
+    const planningRuntime = captureRuntimeEvents(runtime, runtimeEvents);
     const change = await (dependencies.analyzeChange ?? analyzeChange)(context, llm);
     const plan = await (dependencies.planGenericTests ?? planGenericTests)({
       context,
       scan,
       changeAnalysis: change,
-      runtime,
+      runtime: planningRuntime,
       browserMock: input.browserMock,
       webBaseUrl: contract.entrypoints.web?.baseUrl,
       workspace,
       evidencePaths: scan.relevantFiles,
     });
     const allowedOrigins = collectAllowedOrigins(contract);
-    const validated = (dependencies.validateTestPlan ?? validateTestPlan)(plan, {
+    const planForValidation = workspace.baseDir ? plan : downgradeBaseHeadPlan(plan);
+    const validatedBase = (dependencies.validateTestPlan ?? validateTestPlan)(planForValidation, {
       scan,
       ...(workspace.baseDir ? { baseRoot: workspace.baseDir } : {}),
       headRoot: workspace.headDir,
@@ -153,6 +156,7 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
       allowedOrigins,
       allowPrivateNetworkOrigins: true,
     });
+    const validated = addGeneratedExecutionGap(validatedBase);
     const materialized = await (dependencies.materializeArtifacts ?? materializeArtifacts)(validated.generatedArtifacts, workspace);
     const evidenceRoot = join(outDir, 'artifacts');
     await mkdir(evidenceRoot, { recursive: true });
@@ -160,8 +164,8 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
     const results = input.mode === 'dry-run'
       ? validated.items.map((item) => dryRunActionResult(item))
       : await executeGenericItems(validated.items, executionContext, dependencies);
-    const bundle = bundleEvidence({ results, generated: validated.generatedArtifacts, testRunId, changeSummary: change.summary });
     const matrix = toMatrix(validated, results);
+    const bundle = bundleEvidence({ results, matrix, generated: validated.generatedArtifacts, testRunId, changeSummary: change.summary });
     const gate = evaluateQualityGate({
       plan: validated,
       results,
@@ -186,7 +190,8 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
       bundle,
       gate,
       materialized,
-      runtimeEvents: [],
+      runtimeEvents: boundRuntimeEvents(runtimeEvents),
+      runtimeMetadata: { kind: runtime.kind, required: runtime.required },
     });
     const reportInput = {
       decision: gate.decision,
@@ -204,9 +209,42 @@ async function runGenericWorkflow(input: WorkflowInput, dependencies: WorkflowDe
     await writeFile(artifacts.htmlReportPath!, generateHtmlReport(reportInput));
     return { decision: gate.decision, reportPath: artifacts.reportPath!, htmlReportPath: artifacts.htmlReportPath!, evidencePath: artifacts.evidencePath!, artifactPaths: artifacts };
   } finally {
-    await runtime?.dispose().catch(() => undefined);
-    await workspace.cleanup().catch(() => undefined);
+    const cleanupFailures: Error[] = [];
+    try {
+      await runtime?.dispose();
+    } catch {
+      cleanupFailures.push(new Error('Agent runtime disposal failed.'));
+    }
+    try {
+      await workspace.cleanup();
+    } catch {
+      cleanupFailures.push(new Error('Execution workspace cleanup failed.'));
+    }
+    if (cleanupFailures.length > 0) throw new AggregateError(cleanupFailures, 'Workflow cleanup failed due to an environment error.');
   }
+}
+
+function downgradeBaseHeadPlan(plan: TestPlan): TestPlan {
+  const items = plan.items.map((item) => item.comparison === 'base-head' ? { ...item, comparison: 'head-only' as const } : item);
+  const hadBaseHead = plan.items.some((item) => item.comparison === 'base-head');
+  return hadBaseHead
+    ? { ...plan, items, gaps: [...plan.gaps, { code: 'base-revision-unavailable', detail: 'Local workspace has no verified base revision; base/head comparison was not executed.', severity: 'warning' }] }
+    : plan;
+}
+
+function addGeneratedExecutionGap(plan: TestPlan): TestPlan {
+  if (plan.generatedArtifacts.length === 0 || !plan.items.some((item) => item.risk.level === 'high')) return plan;
+  const commandPaths = plan.items.flatMap((item) => item.action.kind === 'native' ? item.action.command.args : []);
+  const explicitlyMapped = plan.generatedArtifacts.some((artifact) => commandPaths.includes(artifact.relativePath));
+  if (explicitlyMapped) return plan;
+  return {
+    ...plan,
+    gaps: [...plan.gaps, {
+      code: 'generated-tests-not-executed',
+      detail: 'Generated tests are materialized for patch/evidence review only; no validated action mapped them into an execution command.',
+      severity: 'blocking',
+    }],
+  };
 }
 
 async function executeGenericItems(items: readonly TestPlanItem[], context: ExecutionContext, dependencies: WorkflowDependencies): Promise<readonly ActionResult[]> {
@@ -269,6 +307,30 @@ function dryRunActionResult(item: TestPlanItem): ActionResult {
   return { id: item.id, title: item.title, risk: item.risk.level, status: 'not_run', category: 'unknown', reason: 'dry-run 未执行动作。', evidence: {} };
 }
 
+function captureRuntimeEvents(runtime: AgentRuntime, events: AgentEvent[]): AgentRuntime {
+  return {
+    kind: runtime.kind,
+    required: runtime.required,
+    connect: (...args) => runtime.connect(...args),
+    generateStructured: async (input) => {
+      try {
+        const result = await runtime.generateStructured(input);
+        events.push(...result.events);
+        return result;
+      } catch {
+        events.push({ type: 'error', message: 'Structured runtime generation failed.', at: new Date().toISOString() });
+        throw new Error('Structured runtime generation failed.');
+      }
+    },
+    cancel: (reason) => runtime.cancel(reason),
+    dispose: () => runtime.dispose(),
+  };
+}
+
+function boundRuntimeEvents(events: readonly AgentEvent[]): AgentEvent[] {
+  return events.slice(0, 512);
+}
+
 function toMatrix(plan: TestPlan, results: readonly ActionResult[]): TestMatrixItem[] {
   const byId = new Map(results.map((result) => [result.id, result]));
   return plan.items.map((item) => {
@@ -296,6 +358,7 @@ async function writeGenericArtifacts(input: {
   scan: RepositoryScan; contract: Awaited<ReturnType<typeof resolveDeployContract>>; change: Awaited<ReturnType<typeof analyzeChange>>;
   plan: TestPlan; results: readonly ActionResult[]; matrix: TestMatrixItem[]; bundle: ReturnType<typeof bundleEvidence>;
   gate: ReturnType<typeof evaluateQualityGate>; materialized: Awaited<ReturnType<typeof materializeArtifacts>>; runtimeEvents: readonly AgentEvent[];
+  runtimeMetadata: { kind: string; required: boolean };
 }): Promise<Record<string, string>> {
   const paths = {
     runPath: join(input.outDir, 'run.json'), testPlanPath: join(input.outDir, 'test-plan.json'), eventsPath: join(input.outDir, 'agent-events.jsonl'),
@@ -309,7 +372,7 @@ async function writeGenericArtifacts(input: {
   await writeFile(paths.permissionAuditPath, input.runtimeEvents.filter((event) => event.type === 'permission').map((event) => JSON.stringify(event)).join('\n') + (input.runtimeEvents.some((event) => event.type === 'permission') ? '\n' : ''));
   await writeFile(paths.generatedPatchPath, 'generatedPatch' in input.bundle ? String((input.bundle as { generatedPatch: string }).generatedPatch) : '');
   await writeFile(paths.junitPath, generateJUnit(input.results));
-  await writeFile(paths.runPath, JSON.stringify({ testRunId: input.testRunId, source: input.context.source, revisions: input.workspace.revisions, scan: input.scan, contract: input.contract, decision: input.gate.decision, artifacts: paths, generated: input.materialized, results: input.results }, null, 2));
+  await writeFile(paths.runPath, JSON.stringify({ testRunId: input.testRunId, source: input.context.source, revisions: input.workspace.revisions, runtime: { ...input.runtimeMetadata, eventCount: input.runtimeEvents.length }, scan: input.scan, contract: input.contract, decision: input.gate.decision, artifacts: paths, generated: input.materialized, results: input.results }, null, 2));
   return paths;
 }
 
